@@ -1,0 +1,10 @@
+{
+  "name": "NVIDIA H200 NVL",
+  "memory_bandwidth_bytes_per_s": 4800000000000,
+  "compute_flops_per_s": {
+    "bf16_tensor": 835500000000000,
+    "fp32": 60000000000000
+  },
+  "source": "https://www.nvidia.com/en-us/data-center/h200/",
+  "notes": "Published peak capabilities, not fitted throughput. BF16 uses half the advertised 1671 sparse TFLOPS; FP32 is the 60 TFLOPS NVL value, not the SXM value. Decimal SI units. This GPU cost descriptor does not specify server connectivity or usable memory capacity."
+}

@@ -1,0 +1,50 @@
+{
+  "rounds": [
+    {
+      "samples": [
+        {
+          "sample_id": "A1",
+          "group_id": "A",
+          "prompt_tokens": 24,
+          "output_tokens": 2,
+          "reward": 0
+        },
+        {
+          "sample_id": "A2",
+          "group_id": "A",
+          "prompt_tokens": 24,
+          "output_tokens": 4,
+          "reward": 1
+        },
+        {
+          "sample_id": "B1",
+          "group_id": "B",
+          "prompt_tokens": 40,
+          "output_tokens": 3,
+          "reward": 1
+        },
+        {
+          "sample_id": "B2",
+          "group_id": "B",
+          "prompt_tokens": 40,
+          "output_tokens": 5,
+          "reward": 0
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "A1",
+              "A2"
+            ],
+            [
+              "B1",
+              "B2"
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

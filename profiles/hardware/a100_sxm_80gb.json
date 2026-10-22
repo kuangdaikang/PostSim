@@ -1,0 +1,10 @@
+{
+  "name": "NVIDIA A100-SXM4-80GB",
+  "memory_bandwidth_bytes_per_s": 2039000000000,
+  "compute_flops_per_s": {
+    "bf16_tensor": 312000000000000,
+    "fp32": 19500000000000
+  },
+  "source": "https://www.nvidia.com/content/dam/en-zz/Solutions/Data-Center/a100/pdf/a100-80gb-datasheet-update-nvidia-us-1521051-r2-web.pdf",
+  "notes": "Published dense peak capabilities; 624 sparse BF16 TFLOPS is not used. Decimal SI units. Target descriptor for migration checks, not an accuracy claim or a measured A100 performance table. Server connectivity and usable memory capacity are separate configuration inputs."
+}

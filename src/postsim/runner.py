@@ -1,0 +1,183 @@
+"""Synchronous graph-boundary coordinator: the backend owns simulated time."""
+from dataclasses import asdict
+import json
+from pathlib import Path
+
+from .contracts import Completion, GeneratedSample, GenerationExecutor, ScoredSample
+from .errors import PostSimError, StateConflict
+from .execution import execute_plan
+from .state import StorageLedger, VersionState
+from .workflow import SyncGRPO
+from . import __version__
+
+
+def _optimizer_participants(operations):
+    participants = {}
+    for op in operations:
+        if op.optimizer_step is not None:
+            ranks = participants.setdefault(op.optimizer_step, set())
+            if op.rank in ranks:
+                raise StateConflict("Each optimizer step needs one completion per participating rank")
+            ranks.add(op.rank)
+    return participants
+
+
+class Simulator:
+    def __init__(self, config, backend, workload, role_models, generation: GenerationExecutor | None = None,
+                 role_executors=None, buffer_pool=None):
+        self.config = config
+        self.backend = backend
+        self.workload = workload
+        self.models = role_models
+        self.buffer_pool = buffer_pool
+        self.generation = generation
+        self.role_executors = dict(role_executors or {})
+        if generation is not None:
+            if "generate" in self.role_executors:
+                raise StateConflict("Specify generation once")
+            self.role_executors["generate"] = generation
+        self.workflow = SyncGRPO(workload, **config.get("workflow", {}))
+        self.versions = VersionState()
+        self.storage = StorageLedger(config["storage"]["capacities"])
+        for allocation in config["storage"]["allocations"]:
+            self.storage.allocate(allocation["id"], allocation["device"], allocation["bytes"])
+            for view in allocation["views"]:
+                self.storage.bind(view, allocation["id"])
+        for executor in self.role_executors.values():
+            executor.attach_storage(self.storage)
+        self.events = []
+        self._outcomes = ()  # Kept outside the workflow's visible state.
+
+    def _record(self, event: str, command=None, **data):
+        entry = {"id": len(self.events), "time_ns": self.backend.now_ns, "event": event,
+                 "cause": len(self.events) - 1 if self.events else None, **data}
+        if command is not None:
+            entry["command"] = asdict(command)
+        self.events.append(entry)
+
+    def _node_observer(self, command, plan):
+        operations = {op.operation_id: op for op in plan.operations}
+        participants = _optimizer_participants(plan.operations)
+        done = {step: set() for step in participants}
+
+        def observe(event, state):
+            step_index = operations[event.operation_id].optimizer_step
+            if event.phase == "complete" and step_index is not None:
+                done[step_index].add(event.rank)
+                if done[step_index] == participants[step_index]:
+                    step = command.steps[step_index]
+                    parent = command.input_version + step_index
+                    self.versions.update(parent, parent + 1, step.sample_ids, command.round_id,
+                                         step.epoch_id, step.minibatch_id, event.time_ns)
+                    self._record("optimizer_completed", command, optimizer_step=step_index,
+                                 training_version=self.versions.training_version)
+            self._record("node_" + event.phase, operation_id=event.operation_id, rank=event.rank,
+                         optimizer_step=step_index, state=asdict(state),
+                         used_bytes={d: self.storage.used(d) for d in self.storage.capacities},
+                         peak_bytes=dict(self.storage.peak_bytes))
+        return observe
+
+    def run(self, output: Path) -> dict:
+        status, diagnosis = "completed", None
+        try:
+            self._record("initial_state", versions=self.versions.snapshot(), storage=self.storage.snapshot())
+            while not self.workflow.finished:
+                command = self.workflow.next_command(self.versions)
+                if command.role == "generate":
+                    self._outcomes = tuple(self.workload.resolve(r) for r in self.workflow.requests(self.versions))
+                executor = self.role_executors.get(command.role)
+                model = executor if executor is not None else self.models
+                plans = model.prepare(command, self._outcomes, dict(self.workflow.generated))
+                if not plans or any(plan.command != command for plan in plans):
+                    raise StateConflict("Role model needs nonempty fragments of the original workflow command")
+                if len({plan.execution_id for plan in plans}) != len(plans):
+                    raise StateConflict("Role fragments need distinct execution identities")
+                declared = []
+                for plan in plans:
+                    node_steps = _optimizer_participants(plan.operations)
+                    if plan.optimizer_step is not None:
+                        if node_steps:
+                            raise StateConflict("A step cannot commit at both node and fragment completion")
+                        declared.append(plan.optimizer_step)
+                    else:
+                        declared.extend(sorted(node_steps))
+                steps = tuple(declared)
+                if steps != tuple(range(len(command.steps))):
+                    raise StateConflict("Fragments must complete each optimizer step once in command order")
+                if executor is not None and len(plans) != 1:
+                    raise StateConflict("Dynamic role executors require one outer fragment")
+                role_start_ns = self.backend.now_ns
+                for plan in plans:
+                    if self.buffer_pool is not None:
+                        plan = self.buffer_pool.prepare(plan, self.storage)
+                    admission = self.storage.admit(plan.execution_id, plan.memory, plan.read_views, plan.write_views,
+                                                   plan.completed_bindings, plan.required_devices)
+                    self._record("admitted", command, execution_id=plan.execution_id,
+                                 storage=self.storage.snapshot(), cost_provenance=plan.cost_provenance)
+                    completed = False
+                    start_ns = self.backend.now_ns
+                    try:
+                        completion = (executor.execute(plan, self._outcomes) if executor is not None
+                                      else execute_plan(self.backend, self.storage, plan, self._node_observer(command, plan)))
+                        if (completion.command_id != plan.execution_id or completion.start_ns != start_ns
+                                or completion.end_ns != self.backend.now_ns):
+                            raise StateConflict("Backend completion identity/time mismatch")
+                        completed = True
+                    finally:
+                        self.storage.finish(admission, completed=completed)
+                    if self.buffer_pool is not None:
+                        self.buffer_pool.completed(plan, completion.end_ns)
+                    if plan.optimizer_step is not None:
+                        step = command.steps[plan.optimizer_step]
+                        parent = command.input_version + plan.optimizer_step
+                        self.versions.update(parent, parent + 1, step.sample_ids, command.round_id,
+                                             step.epoch_id, step.minibatch_id, completion.end_ns)
+                    self._record("fragment_completed", command, execution_id=plan.execution_id,
+                                 completion=asdict(completion), optimizer_step=plan.optimizer_step,
+                                 versions=self.versions.snapshot(), storage=self.storage.snapshot())
+                completion = Completion(command.command_id, role_start_ns, self.backend.now_ns, completion.per_rank)
+                generated, scored = (), ()
+                visible = {}
+                if command.role == "generate":
+                    generated = tuple(GeneratedSample(p.request, p.output_tokens, p.provenance) for p in self._outcomes)
+                    visible = {"generated": [asdict(s) for s in generated]}
+                elif command.role == "score":
+                    scored = tuple(ScoredSample(self.workflow.generated[p.request.sample_id], p.reward)
+                                   for p in self._outcomes)
+                    visible = {"scored": [asdict(s) for s in scored],
+                               "ready_groups": list(self.workflow.groups)}
+                elif command.role == "update":
+                    if self.versions.training_version != command.output_version:
+                        raise StateConflict("Actor call did not complete the expected parameter updates")
+                elif command.role == "publish":
+                    self.versions.publish(command.input_version, completion.end_ns)
+                self.workflow.completed(command, generated, scored)
+                self._record("completed", command, completion=asdict(completion),
+                             versions=self.versions.snapshot(), storage=self.storage.snapshot(), **visible)
+                if command.role == "publish":
+                    self._outcomes = ()
+        except PostSimError as exc:
+            status, diagnosis = exc.code, str(exc)
+            self._record("stopped", status=status, diagnosis=diagnosis)
+        except Exception as exc:
+            status, diagnosis = "invalid_input_or_internal_error", f"{type(exc).__name__}: {exc}"
+            self._record("stopped", status=status, diagnosis=diagnosis)
+        finally:
+            self.backend.close()
+        summary = {"framework": "PostSim", "version": __version__, "status": status,
+                   "diagnosis": diagnosis, "scope": self.config["scope"],
+                   "workload_kind": self.workload.provenance,
+                   "clock_owner": type(self.backend).__name__, "total_ns": self.backend.now_ns,
+                   "completed_rounds": self.workflow.round_id, "versions": self.versions.snapshot(),
+                   "storage": self.storage.snapshot(), "backend_capabilities": asdict(self.backend.capabilities),
+                   "limitations": self.config["limitations"]}
+        if self.generation is not None:
+            summary["generation"] = self.generation.report()
+        if self.buffer_pool is not None:
+            summary["buffer_pool"] = self.buffer_pool.report()
+        if any(role != "generate" for role in self.role_executors):
+            summary["native_roles"] = {role: executor.report() for role, executor in self.role_executors.items()
+                                       if role != "generate"}
+        (output / "events.jsonl").write_text("".join(json.dumps(e, ensure_ascii=False) + "\n" for e in self.events))
+        (output / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
+        return summary

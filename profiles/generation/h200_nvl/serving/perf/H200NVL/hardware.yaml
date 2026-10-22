@@ -1,0 +1,9 @@
+hardware: H200NVL
+written_by: PostSim torch.cuda.mem_get_info total capacity query on physical GPUs 5 and 7
+written_at: 2026-10-20
+spec:
+  gpu_name: NVIDIA H200 NVL
+  compute_capability: "9.0"
+  memory_total_bytes: 150109880320
+  memory_total_gib: 139.80072021484375
+  nvml_memory_total_gib: 140.4013671875

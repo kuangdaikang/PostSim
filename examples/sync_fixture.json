@@ -1,0 +1,62 @@
+{
+  "scope": "Synthetic synchronous GRPO dependency fixture on native ASTRA; not a real training or generation model",
+  "backend": {
+    "repository": "../../related_work_code/llmservingsim"
+  },
+  "role_models": {
+    "kind": "synthetic_fixture",
+    "rank": 0,
+    "costs": {
+      "token_ns": 1000,
+      "score_ns": 1000,
+      "update_ns": 2000,
+      "publish_ns": 1000
+    },
+    "workspace_bytes": {
+      "generate": 8192,
+      "score": 0,
+      "update": 16384,
+      "publish": 4096
+    }
+  },
+  "storage": {
+    "capacities": {
+      "gpu:0": 65536
+    },
+    "allocations": [
+      {
+        "id": "training_weights",
+        "device": "gpu:0",
+        "bytes": 16384,
+        "views": [
+          "training_weights"
+        ]
+      },
+      {
+        "id": "rollout_weights",
+        "device": "gpu:0",
+        "bytes": 16384,
+        "views": [
+          "rollout_weights"
+        ]
+      },
+      {
+        "id": "optimizer",
+        "device": "gpu:0",
+        "bytes": 8192,
+        "views": [
+          "optimizer"
+        ]
+      }
+    ]
+  },
+  "limitations": [
+    "All outcomes, costs and allocations are explicit synthetic fixtures, not H200 measurements.",
+    "One virtual rank, synchronous whole-graph boundaries, no concurrent-role contention.",
+    "The real LLMServingSim scheduler and complete SimAI training schedule are not connected to this workflow yet.",
+    "No old/ref log-prob, numeric advantage, loss or learned weights are computed; this is a dependency fixture.",
+    "Ledger models whole-allocation identity and exclusive leases; no allocator, fragmentation or subrange model.",
+    "Each round supplies its own fixed workload; execution versions are assigned by the controller."
+  ],
+  "workload": "sync_workload.json"
+}

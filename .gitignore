@@ -1,0 +1,32 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+/build/
+/dist/
+
+# Local environments, native builds and generated execution output.
+/.venv/
+/.venvs/
+/venv/
+/.cache/
+/.artifacts/
+/outputs/
+*.log
+*.tmp
+*.swp
+.DS_Store
+/.idea/
+/.vscode/
+.env
+.env.*
+!.env.example
+
+# Historical research evidence/design stays local, not runtime inputs.
+/validation/
+/跨硬件与跨模型迁移改造方案.md
+
+# Keep profiles/**/*.json, profiles/**/*.csv and topology files versioned.
