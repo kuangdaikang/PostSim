@@ -99,7 +99,7 @@ assert not torch.cuda.is_initialized()
                      "hidden_act": "silu", "use_sliding_window": False, **case}))
             env = os.environ | {"CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1",
                                 "PYTHONPATH": os.pathsep.join((str(root / "src"),
-                                                               str(root.parent / "related_work_code/verl")))}
+                                                               str(root / "related_work_code/verl")))}
             result = subprocess.run([os.environ["POSTSIM_VERL_PYTHON"], "-c", script, str(output)],
                                     env=env, capture_output=True, text=True, timeout=120)
             self.assertEqual(result.returncode, 0, result.stderr)

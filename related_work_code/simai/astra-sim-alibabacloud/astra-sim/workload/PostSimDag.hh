@@ -1,0 +1,49 @@
+// Explicit FSDP2 work; time and communication stay in the native SimAI engine.
+#ifndef POSTSIM_DAG_HH
+#define POSTSIM_DAG_HH
+#include "astra-sim/system/Callable.hh"
+#include <map>
+#include <set>
+#include <string>
+#include <vector>
+
+namespace AstraSim {
+class Sys;
+class DataSet;
+
+class PostSimDag : public Callable {
+ public:
+  PostSimDag(Sys* sys, const std::string& path);
+  void call(EventType event, CallData* data) override;
+
+ private:
+  struct Node {
+    std::string kind;
+    Tick duration;
+    uint64_t bytes;
+    int collective;
+    bool notify;
+    std::vector<int> parents;
+    std::vector<int> children;
+    std::vector<int> transfer_path;
+    int remaining = 0;
+    uint64_t notification = 0;
+    bool transfer_started = false;
+  };
+  Sys* sys;
+  std::map<int, Node> nodes;
+  std::set<int> ready;
+  std::map<int, std::pair<int, DataSet*>> datasets;
+  bool compute_busy = false;
+  bool host_busy = false;
+  bool copy_busy = false;
+  bool communication_busy = false;
+  bool finished = false;
+  int next_collective = 0;
+  size_t completed = 0;
+  void issue_ready();
+  void complete(int id);
+  void transfer_finished(int id);
+};
+}  // namespace AstraSim
+#endif

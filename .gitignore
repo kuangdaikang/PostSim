@@ -28,5 +28,32 @@ htmlcov/
 # Historical research evidence/design stays local, not runtime inputs.
 /validation/
 /跨硬件与跨模型迁移改造方案.md
+/tools/audit_sources.py
 
 # Keep profiles/**/*.json, profiles/**/*.csv and topology files versioned.
+
+# Vendor only the backends and workload source actually called by PostSim.
+/related_work_code/*
+!/related_work_code/README.md
+!/related_work_code/LOCAL_MODIFICATIONS.md
+!/related_work_code/VENDORED_SOURCES.md
+!/related_work_code/simai/
+!/related_work_code/llmservingsim/
+!/related_work_code/verl/
+
+# Native outputs stay local; build scripts and initialized dependency sources stay versioned.
+/related_work_code/**/CMakeFiles/
+/related_work_code/**/CMakeCache.txt
+/related_work_code/**/compile_commands.json
+/related_work_code/llmservingsim/astra-sim/build/*/build/
+/related_work_code/simai/astra-sim-alibabacloud/build/*/build/
+/related_work_code/simai/ns-3-alibabacloud/simulation/build/
+/related_work_code/simai/ns-3-alibabacloud/simulation/cmake-cache/
+/related_work_code/simai/aicb/download/
+/related_work_code/simai/aicb/results/
+/related_work_code/**/*.o
+/related_work_code/**/*.a
+/related_work_code/**/*.so
+/related_work_code/**/*.so.*
+/related_work_code/**/*.whl
+/related_work_code/**/*.deb

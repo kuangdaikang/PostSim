@@ -7,7 +7,7 @@ from postsim.backends.astra import NativeAstraBackend
 from postsim.contracts import Command, ExecutionPlan, Operation
 from postsim.errors import Unsupported
 
-REPOSITORY = Path(__file__).resolve().parents[2] / "related_work_code/llmservingsim"
+REPOSITORY = Path(__file__).resolve().parents[1] / "related_work_code/llmservingsim"
 BINARY = REPOSITORY / "astra-sim/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware"
 
 

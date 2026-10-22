@@ -1,7 +1,7 @@
 {
   "scope": "LLMServingSim generation frontend integration with synthetic sync GRPO control, scoring, update and publication fixtures; CPU validation only",
   "backend": {
-    "repository": "../../related_work_code/llmservingsim"
+    "repository": "../related_work_code/llmservingsim"
   },
   "role_models": {
     "kind": "synthetic_fixture",

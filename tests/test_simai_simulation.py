@@ -19,9 +19,9 @@ from postsim.state import StorageLedger
 from postsim.workload import Workload
 
 ROOT = Path(__file__).resolve().parents[1]
-REPOSITORY = ROOT.parent / "related_work_code/simai"
+REPOSITORY = ROOT / "related_work_code/simai"
 BINARY = ROOT.parent / ".artifacts/builds/simai_ns3/bin/scratch/ns3.36.1-AstraSimNetwork-default"
-SERVING = ROOT.parent / "related_work_code/llmservingsim"
+SERVING = ROOT / "related_work_code/llmservingsim"
 ASTRA = SERVING / "astra-sim/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware"
 
 

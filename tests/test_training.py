@@ -17,7 +17,7 @@ from postsim.state import StorageLedger
 from postsim.workload import Workload
 
 ROOT = Path(__file__).resolve().parents[1]
-REPOSITORY = ROOT.parent / "related_work_code/llmservingsim"
+REPOSITORY = ROOT / "related_work_code/llmservingsim"
 BINARY = REPOSITORY / "astra-sim/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware"
 
 
@@ -299,7 +299,7 @@ class VerlSourceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             (directory / "config.yaml").write_text(yaml.safe_dump(config))
-            source = VerlFSDP2Source(ROOT.parent / "related_work_code/verl", Path(os.environ["POSTSIM_VERL_PYTHON"]))
+            source = VerlFSDP2Source(ROOT / "related_work_code/verl", Path(os.environ["POSTSIM_VERL_PYTHON"]))
             result = source.generate(workload, directory / "config.yaml", ROOT.parent / ".artifacts/models/Qwen3-8B",
                                      2, directory / "output")
         self.assertEqual(result["model"]["parameters"], 8190735360)

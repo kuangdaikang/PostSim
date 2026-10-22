@@ -9,7 +9,7 @@ ROOT = Path(__file__).resolve().parents[1]
 
 class CostTableTests(unittest.TestCase):
     def test_aiob_units_shape_scaling_and_hardware_boundary(self):
-        example = ROOT.parent / "related_work_code/simai/aicb/workload/aiob_inputs/Example.txt"
+        example = ROOT / "related_work_code/simai/aicb/workload/aiob_inputs/Example.txt"
         table = OperatorCostTable.from_aiob(example, hardware="example_gpu_unspecified", bindings=[
             {"section": "atten_linear", "kernel": "gemm_nt", "dtype": "bf16", "shape": [8, 16, 16],
              "scaling": "tokens", "scale_range": [0.5, 2]}])

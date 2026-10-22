@@ -11,7 +11,8 @@ PostSim（Post-Training Simulator）模拟大模型后训练的工作流、主�
 | `src/postsim/` | 核心、后端适配器、工作展开与实验采集工具 | 提交 |
 | `tests/`、`examples/` | 自动化测试、示例和采集配置 | 提交 |
 | `profiles/` | 当前算子、生成、通信基准及硬件描述，JSON/CSV 原生格式 | 提交，补测后持续更新 |
-| `tools/` | 后端构建、源码核查及集成检查脚本 | 提交 |
+| `tools/` | 后端构建及集成检查脚本 | 提交；旧 Git checkout 调研脚本 `audit_sources.py` 本地忽略 |
+| `related_work_code/` | SimAI、LLMServingSim、verl 及必要依赖与本地改动 | 仅提交实际调用的源码快照，其他参考实现忽略 |
 | `pyproject.toml`、`README.md`、`.gitignore` | 包配置和仓库入口 | 提交 |
 | `validation/` | 历史先导、校准结论与原开发说明 | 本地保留，忽略 |
 | `跨硬件与跨模型迁移改造方案.md` | 阶段性迁移设计记录 | 本地保留，忽略 |
@@ -30,7 +31,7 @@ PostSim（Post-Training Simulator）模拟大模型后训练的工作流、主�
 
 计算成本依据基准工作量和目标硬件能力缩放；搬运按数据量、路径与共享带宽估算；集合通信使用原生后端。CPU/VMM 仅按事务预设成本，不要求目标硬件实测，也不展开 allocator 内部。
 
-## 环境与外部后端
+## 环境与后端源码
 
 以下命令均从本仓库根目录执行。核心包要求 Python 3.10+：
 
@@ -44,7 +45,7 @@ python -m postsim --help
 ```text
 llm_post_train_sim/
 ├── postsim/                 # 本仓库，包含 profiles/tools/validation
-├── related_work_code/       # 修改后的 SimAI、LLMServingSim、verl 等
+│   └── related_work_code/   # SimAI、LLMServingSim、verl 源码快照
 ├── .artifacts/              # 构建、模型、数据集及原始实验输出
 ├── .venvs/                  # 现有 llmservingsim、verl_probe 环境
 └── paper/
@@ -55,7 +56,7 @@ llm_post_train_sim/
         └── template/
 ```
 
-运行配置显式指定后端位置；当前原生测试和检查工具按上述相邻目录布局寻找后端。**后端包含项目所需的本地扩展，上游原版不能直接替代。** 改动说明在工作区的 `../related_work_code/LOCAL_MODIFICATIONS.md`；这些源码和修改不包含在本仓库内，需单独管理与分发。
+运行配置显式指定后端位置；原生测试和检查工具从仓库内 `related_work_code/` 寻找源码，构建产物与虚拟环境仍按上述工作区布局定位。**后端包含项目所需的本地扩展，上游原版不能直接替代。** 这些改动随本仓库管理，见[提交范围与依赖说明](related_work_code/README.md)、[基线版本](related_work_code/VENDORED_SOURCES.md)及[本地修改记录](related_work_code/LOCAL_MODIFICATIONS.md)。
 
 ## 运行与检查
 

@@ -1,0 +1,78 @@
+# Phi MoE family — class catalog (Microsoft Phi mixture-of-experts models).
+#
+# This catalog covers Phi-3.5-MoE-instruct and related
+# ``PhiMoEForCausalLM`` variants. Pick the specific model at the CLI.
+#
+# Distinguishing feature: Phi MoE uses plain ``nn.LayerNorm`` (not
+# RMSNorm) for input/post/final layernorms. The catalog binding uses
+# ``vllm: LayerNorm`` to match the bare ``torch.nn.LayerNorm`` that
+# vLLM's CUDA profiler reports. ``num_experts`` / ``top_k`` are read
+# from the HF config at engine boot, not declared here.
+#
+# Canonical layer names mirror vLLM's attribute names (see
+# ../vllm/vllm/model_executor/models/phimoe.py).
+#
+# ``sequence:`` describes the ordered pipeline the simulator's
+# trace_generator walks to emit one iteration. Names must appear in
+# ``catalog`` below. TP ALLREDUCE (after ``o_proj`` / ``down_proj``)
+# and EP ALLTOALL (around ``moe``) are attached by the simulator from
+# cluster config and need not be listed here.
+
+
+blocks:
+  attn:
+    full_attention:
+      pre_attn:  [layernorm, qkv_proj, rotary_emb, attention]
+      post_attn: [o_proj, layernorm, block_glue]
+  mlp:
+    moe:   [moe]
+
+shared:
+  prologue:  [embedding]
+  head:      [final_layernorm, lm_head, sampler]
+
+
+catalog:
+  dense:
+    embedding:
+      vllm: VocabParallelEmbedding
+    layernorm:
+      vllm: LayerNorm
+      within: PhiMoEDecoderLayer
+      tp_stable: true
+    qkv_proj:
+      vllm: QKVParallelLinear
+    rotary_emb:
+      vllm: RotaryEmbedding
+    o_proj:
+      vllm: RowParallelLinear
+      within: PhiMoEAttention
+    final_layernorm:
+      vllm: LayerNorm
+      within: PhiMoEForCausalLM
+      tp_stable: true
+    block_glue:
+      # This family's decoder forward does eager tensor work outside any
+      # module -- ``profiler coverage`` reports it as one unbound
+      # ``void at::native::...`` node under PhiMoEDecoderLayer, 2.0-2.3 us in
+      # each of the three regimes, which is the 0.6% that kept coverage at
+      # 99.4%. Mixtral's forward does not, which is why its catalog needs no
+      # equivalent. Prefix-matched as a group and summed into one trace node,
+      # the same way DeepSeek's ``indexer_glue`` and Qwen3.5's ``gdn_glue``
+      # are; guarded to the decoder layer so it can only ever pick up work
+      # that no bound module already claims.
+      vllm: ["void at::native::*", "Memcpy*", "Memset*"]
+      within: PhiMoEDecoderLayer
+  per_sequence:
+    lm_head:
+      vllm: LogitsProcessor
+    sampler:
+      vllm: Sampler
+      tp_stable: true
+  attention:
+    attention:
+      vllm: Attention
+  moe:
+    moe:
+      vllm: PhiMoE
+      sequence_parallel: false

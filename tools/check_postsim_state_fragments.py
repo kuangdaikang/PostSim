@@ -72,7 +72,7 @@ def check(output):
     source.write_text(json.dumps(data, indent=2) + "\n")
     config["workload"] = str(source)
     (output / "config.json").write_text(json.dumps(config, indent=2) + "\n")
-    backend = NativeAstraBackend(ROOT.parent / "related_work_code/llmservingsim", output / "backend")
+    backend = NativeAstraBackend(ROOT / "related_work_code/llmservingsim", output / "backend")
     try:
         simulator = Simulator(config, backend, Workload.from_path(source),
                               OptimizerFragmentsFixture(config["role_models"]))

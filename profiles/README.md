@@ -11,7 +11,7 @@
 | **communication/** | [训练有效拓扑](communication/h200_nvl/nv6_dp2_effective_topology.txt)、[生成AR/AG数据](communication/h200_nvl/nv6_tp2_collectives.json) | 本机两卡校准与验证数据，不直接作为其他硬件的带宽 |
 | **hardware/** | [H200 NVL](hardware/h200_nvl.json)、[A100 SXM 80GB](hardware/a100_sxm_80gb.json) | 公开规格及来源，不是实测成本，也不包含完整服务器拓扑 |
 
-CPU/VMM 不建设专用服务库，不同准备/管理位置分别使用预设值，同一位置跨硬件、模型共用；保留原生依赖与并行。数值与近似边界见[框架设计 §6.3](../../paper/dac2027/proposal/大模型后训练仿真框架设计.md)，不作为测量数据库条目。已有诊断结论见 [validation](../validation/README.md)，原始测量仍在 `.artifacts/`。SimAI 示例直接使用[上游源码中的文件](../../related_work_code/simai/aicb/workload/aiob_inputs/Example.txt)，不在此重复复制。
+CPU/VMM 不建设专用服务库，不同准备/管理位置分别使用预设值，同一位置跨硬件、模型共用；保留原生依赖与并行。数值与近似边界见[框架设计 §6.3](../../paper/dac2027/proposal/大模型后训练仿真框架设计.md)，不作为测量数据库条目。已有诊断结论见 [validation](../validation/README.md)，原始测量仍在 `.artifacts/`。SimAI 示例直接使用[上游源码中的文件](../related_work_code/simai/aicb/workload/aiob_inputs/Example.txt)，不在此重复复制。
 
 ## 仿真读取入口
 

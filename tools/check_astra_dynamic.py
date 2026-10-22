@@ -13,7 +13,7 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-REPO = ROOT.parent / "related_work_code/llmservingsim"
+REPO = ROOT / "related_work_code/llmservingsim"
 ASTRA = REPO / "astra-sim"
 STAGES = (("generation_fixture", 1000), ("update_1_fixture", 2000),
           ("update_2_fixture", 3000), ("publication_fixture", 500))

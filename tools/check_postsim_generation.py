@@ -10,7 +10,7 @@ import re
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
-REPOSITORY = ROOT.parent / "related_work_code/llmservingsim"
+REPOSITORY = ROOT / "related_work_code/llmservingsim"
 EXAMPLE = ROOT / "examples/serving_sync_fixture.json"
 PYTHON = ROOT.parent / ".venvs/llmservingsim/bin/python"
 

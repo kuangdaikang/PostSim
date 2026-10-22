@@ -1,7 +1,7 @@
 {
   "scope": "Synthetic synchronous GRPO dependency fixture on native ASTRA; not a real training or generation model",
   "backend": {
-    "repository": "../../related_work_code/llmservingsim"
+    "repository": "../related_work_code/llmservingsim"
   },
   "role_models": {
     "kind": "synthetic_fixture",

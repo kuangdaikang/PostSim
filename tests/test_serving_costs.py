@@ -16,7 +16,7 @@ from postsim.serving_costs import ServingCosts, _attention_shape, _module_shape,
 from postsim.workload import Workload
 
 ROOT = Path(__file__).resolve().parents[1]
-REPOSITORY = ROOT.parent / "related_work_code/llmservingsim"
+REPOSITORY = ROOT / "related_work_code/llmservingsim"
 BINARY = REPOSITORY / "astra-sim/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware"
 PROFILE = ROOT / "profiles/generation/h200_nvl/serving/perf/H200NVL/Qwen/Qwen3-8B/bf16/tp2"
 CONFIG = ROOT / "profiles/generation/models/Qwen/Qwen3-8B.json"

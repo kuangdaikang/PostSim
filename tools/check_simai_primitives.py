@@ -14,8 +14,8 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-SERVING = ROOT.parent / 'related_work_code/llmservingsim'
-AICB = ROOT.parent / 'related_work_code/simai/aicb'
+SERVING = ROOT / 'related_work_code/llmservingsim'
+AICB = ROOT / 'related_work_code/simai/aicb'
 ASTRA = SERVING / 'astra-sim'
 TAIL_NS = (1000, 1500)  # Explicit probe operations, not optimizer costs.
 

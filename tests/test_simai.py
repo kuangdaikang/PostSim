@@ -6,7 +6,7 @@ import unittest
 from postsim.backends.simai import AICBWorkloadSource, SimAIAnalytical, TrainingShape
 
 ROOT = Path(__file__).resolve().parents[1]
-REPOSITORY = ROOT.parent / "related_work_code/simai"
+REPOSITORY = ROOT / "related_work_code/simai"
 BINARY = ROOT.parent / ".artifacts/builds/simai_analytical/simai_analytical/SimAI_analytical"
 
 

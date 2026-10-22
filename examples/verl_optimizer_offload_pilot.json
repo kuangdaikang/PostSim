@@ -1,5 +1,5 @@
 {
-  "repository": "../../related_work_code/verl",
+  "repository": "../related_work_code/verl",
   "model_path": "../../.artifacts/models/Qwen3-8B",
   "train_file": "../../.artifacts/datasets/gsm8k/train.parquet",
   "validation_file": "../../.artifacts/datasets/gsm8k/test.parquet",

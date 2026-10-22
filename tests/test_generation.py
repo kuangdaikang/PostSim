@@ -16,7 +16,7 @@ from postsim.runner import Simulator
 from postsim.workload import Workload
 
 ROOT = Path(__file__).resolve().parents[1]
-REPOSITORY = ROOT.parent / "related_work_code/llmservingsim"
+REPOSITORY = ROOT / "related_work_code/llmservingsim"
 BINARY = REPOSITORY / "astra-sim/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware"
 
 

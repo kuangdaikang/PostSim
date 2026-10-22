@@ -9,7 +9,7 @@ from postsim.errors import CapacityExceeded, StateConflict
 from postsim.execution import execute_plan
 from postsim.state import StorageLedger
 
-REPOSITORY = Path(__file__).resolve().parents[2] / "related_work_code/llmservingsim"
+REPOSITORY = Path(__file__).resolve().parents[1] / "related_work_code/llmservingsim"
 BINARY = REPOSITORY / "astra-sim/build/astra_analytical/build/bin/AstraSim_Analytical_Congestion_Unaware"
 
 
