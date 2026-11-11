@@ -26,6 +26,8 @@ def _collective(kind, dims, size):
 
 
 def emit_native_components(ctx, bctx, lines, power_acc, layer_num, batch_id, batch_tag):
+    if ctx.cost_provider is not None:
+        return _emit_external_components(ctx, bctx, lines, layer_num, batch_id, batch_tag)
     root = Path(ctx.perf_db['root'])/f'tp{ctx.tp_size}'
     available = ctx.perf_db.setdefault('native_moe_index_present', {})
     if ctx.tp_size not in available:
@@ -154,4 +156,80 @@ def emit_native_components(ctx, bctx, lines, power_acc, layer_num, batch_id, bat
         if ctx.tp_size > 1:
             power_acc.link_data_bytes += total_ring_data(local*h*ctx.fp,ctx.tp_size,
                 collective='allgather' if sp else 'allreduce')
+    return True
+
+
+def _emit_external_components(ctx, bctx, lines, layer_num, batch_id, batch_tag):
+    """Expose the native BF16 modular phases to a portable cost provider.
+
+    Uses the same MoeTarget token domains and ragged Ring envelope as the
+    measured component path. Individual operator costs are aggregated only
+    between existing communication boundaries.
+    """
+    counts = ctx.dp_token_counts or (bctx.total_len,)
+    dp = len(counts)
+    ep = ctx.ep_total > 1
+    if ((ep and (ctx.local_ep != ctx.tp_size or ctx.ep_total != ctx.tp_size * dp))
+            or ctx.gate.E % ctx.ep_total or ctx.gate.routing_policy != 'BALANCED'):
+        raise ValueError('Portable MoE requires balanced routing and either TP or full TP*DP EP')
+    if counts[ctx.dp_rank] != bctx.total_len:
+        raise ValueError('MoE token vector differs from this DP member')
+    sp = ep and ctx.tp_size > 1 and dp > 1
+    domain = (MoeTarget(ctx.tp_size, dp, ctx.ep_total, ctx.dp_rank * ctx.local_ep,
+                       sp).token_domains(counts) if ep else dict(
+        gate_rows=counts[ctx.dp_rank], expert_rows=sum(counts), dispatch_rows=counts))
+    local, gathered = domain['gate_rows'], domain['expert_rows']
+    h, e, k = ctx.config['hidden_size'], ctx.gate.E, ctx.gate.k
+    local_e = e // ctx.ep_total
+    expert_tp = 1 if ep else ctx.tp_size
+    intermediate = ctx.config['moe_intermediate_size'] // expert_tp
+    routed = ctx.gate.route_ep(layer_num, batch_id, gathered, ctx.ep_total)
+    weight_loc = get_device(ctx.placement, layer_num, 'moe', 'weights')
+    parts = []
+    for local_rank in range(ctx.tp_size):
+        rank = ctx.dp_rank * ctx.local_ep + local_rank if ep else 0
+        pairs, extra = divmod(gathered * k, ctx.ep_total)
+        pairs += rank < extra
+        active = min(local_e, pairs, max((pairs + gathered - 1) // gathered,
+                                        routed.activated_experts[rank]))
+        rows, extra = divmod(pairs, active) if active else (0, 0)
+        expert_counts = tuple(rows + (index < extra) if index < active else 0
+                              for index in range(local_e))
+        times = ctx.cost_provider.moe_components(ctx.config, gate_tokens=local,
+            gathered_tokens=gathered, expert_counts=expert_counts,
+            intermediate=intermediate, batch=bctx)
+        if dp == 1:
+            # The no-DP finalizer copies the local result before the outer TP
+            # reduction. Keep it inside the existing expert submission slot.
+            times = times[0], times[1] + times[2], 0
+        parts.append(times)
+
+    dispatch, combine, restore = 'NONE 0', 'NONE 0', 'NONE 0'
+    if dp > 1:
+        group_size = ctx.ep_total if sp else dp
+        dispatch_dims = ctx.ep_dim if ep else [
+            i == 1 for i in range(len(ctx.tp_dim))]
+        remote_rows = gathered - min(domain['dispatch_rows'])
+        # FusedTopK returns FP32 weights and INT32 ids in the BF16 Triton path.
+        payloads = (h * ctx.fp, k * 4, k * 4)
+        chunks = [(remote_rows * b + group_size - 2) // (group_size - 1) for b in payloads]
+        dispatch = ' '.join(_collective('ALLGATHER', dispatch_dims, size) for size in chunks)
+        combine_size = ((remote_rows * h * ctx.fp + group_size - 2) // (group_size - 1)) * group_size
+        combine = _collective('REDUCESCATTER', dispatch_dims, combine_size)
+        if ctx.tp_size > 1:
+            restore = _collective('ALLGATHER' if sp else 'ALLREDUCE', ctx.tp_dim, local * h * ctx.fp)
+    elif ctx.tp_size > 1:
+        combine = _collective('ALLREDUCE', ctx.tp_dim, local * h * ctx.fp)
+    phases = [(0, 'moe_gate_routing', dispatch), (1, 'moe_experts', combine)]
+    if dp > 1:
+        phases.append((2, 'moe_finalize_copy', restore))
+    for phase, name, end in phases:
+        for rank, times in enumerate(parts):
+            lines.append((f'EXPERT {rank} NONE 0',))
+            rows = gathered if phase == 1 else local
+            weights = h * e * ctx.fp if phase == 0 else (
+                local_e * 3 * h * intermediate * ctx.fp if phase == 1 else 0)
+            lines.append((name, str(times[phase]), 'LOCAL', str(rows * h * ctx.fp), weight_loc,
+                          str(weights), 'LOCAL', str(rows * h * ctx.fp), 'NONE', '0', batch_tag))
+        lines.append((f'EXPERT END {end}',))
     return True

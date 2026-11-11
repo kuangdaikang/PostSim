@@ -397,6 +397,13 @@ class Sys : public Callable {
   static std::atomic<bool> g_sys_inCriticalSection;
   
   std::map<ParallelStrategy,MockNccl::MockNcclComm*> mock_nccl_comms;
+  std::map<int, MockNccl::MockNcclComm*> postsim_comms;
+  std::map<int, LogicalTopology*> postsim_topologies;
+  MockNccl::MockNcclComm* active_postsim_comm = nullptr;
+  DataSet* generate_postsim_collective(int group, MockNccl::GroupType strategy,
+      const std::vector<int>& members, ComType kind, uint64_t bytes, int collective,
+      const std::vector<std::vector<uint64_t>>& peer_bytes);
+
   std::map<std::pair<int,int>, MockNccl::SingleFlow> generate_net_test_flow_model(uint64_t data_size, int nums);
   std::map<std::pair<int,int>, MockNccl::SingleFlow> generate_nvl_test_flow_model(uint64_t data_size, int nums);
   std::shared_ptr<void> generate_flow_model(ParallelStrategy comm_ps,uint64_t data_size, ComType collective_type);

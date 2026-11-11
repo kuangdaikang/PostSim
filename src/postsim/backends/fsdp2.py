@@ -7,6 +7,7 @@ import subprocess
 import tempfile
 
 from ..errors import BackendFailure
+from ..workload import Workload
 
 
 class VerlFSDP2Source:
@@ -15,6 +16,14 @@ class VerlFSDP2Source:
         self.python = python.absolute()  # Resolving the venv symlink would select the system interpreter.
 
     def generate(self, workload, runtime_config: Path, model: Path, ranks: int, output: Path) -> dict:
+        return self._generate(workload, ranks, output, {
+            "runtime_config": str(runtime_config.resolve()), "model": str(model.resolve())})
+
+    def generate_task(self, task: dict, ranks: int, output: Path) -> dict:
+        algorithm = "ppo" if task["verl"].get("algorithm.adv_estimator", "gae") == "gae" else "grpo"
+        return self._generate(Workload(task["workload"]["rounds"], algorithm=algorithm), ranks, output, {"task": task})
+
+    def _generate(self, workload, ranks, output, inputs):
         if type(ranks) is not int or ranks < 1:
             raise ValueError("ranks must be a positive integer")
         for round_input in workload.rounds:
@@ -29,7 +38,7 @@ class VerlFSDP2Source:
         with tempfile.TemporaryDirectory(prefix="postsim-verl-batches-") as temporary:
             root = Path(temporary)
             request = {"rounds": [asdict(entry) for entry in workload.rounds], "ranks": ranks,
-                       "runtime_config": str(runtime_config.resolve()), "model": str(model.resolve())}
+                       "output": str(output.resolve()), **inputs}
             (root / "input.json").write_text(json.dumps(request))
             command = ["nice", "-n", "10", str(self.python), "-m", "postsim.backends._verl_fsdp2", str(root)]
             with (output / "source.log").open("w") as log:

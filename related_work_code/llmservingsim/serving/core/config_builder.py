@@ -4,6 +4,7 @@ import math
 import sys
 import os
 import shutil
+from copy import deepcopy
 from .utils import get_config, num_experts as _num_experts
 from .pim_model import PIMModel
 from .logger import get_logger
@@ -156,10 +157,11 @@ def _resolve_dp_groups(all_instances):
                 raise ValueError(f"DP group '{group_name}': pp_size mismatch ({pp0} vs {m['pp_size']})")
 
         dp_size = len(members)
-        if not members[0].get("is_moe", True):
+        if not members[0].get("is_moe", True) or ep0 == 1:
             # A dense model has no experts, so ``ep_size`` is not a parallelism
             # degree to spread over the group -- it is 1 because there is
-            # nothing to shard. Dividing it by dp_group_size would reject pure
+            # nothing to shard; MoE with EP disabled shards expert matrices by
+            # TP instead. Dividing EP=1 by dp_group_size would reject pure
             # data parallelism over a dense model, which is what vLLM's
             # ``--data-parallel-size`` does on its own.
             ep_total = 1
@@ -212,6 +214,10 @@ def _resolve_dp_groups(all_instances):
     # multi-dimensional topology ([tp_size, num_groups]); local collectives
     # must be scoped to dim 0 so they do not cross instance/PP groups.
     network_dims = _compute_network_dims(all_instances)
+    for inst in all_instances:
+        if inst.get("dp_group") is not None:
+            for name in ("tp_dim", "ep_dim"):
+                inst[name] += [False] * (len(network_dims) - len(inst[name]))
     local_dim = None
     if len(network_dims) > 1:
         local_dim = [True] + [False] * (len(network_dims) - 1)
@@ -246,8 +252,15 @@ def _compute_network_dims(instances):
         first_group = next(iter(dp_groups.values()))
         tp_size = first_group[0]["tp_size"]
         pp_size = first_group[0]["pp_size"]
+        if (sum(map(len, dp_groups.values())) != len(instances)
+                or any(len(group) != len(first_group) or any(
+                    member["tp_size"] != tp_size or member["pp_size"] != pp_size for member in group)
+                    for group in dp_groups.values())):
+            raise ValueError("Native DP topology requires complete equally-sized TP/PP replica groups")
         dims = ([tp_size, pp_size, len(first_group)] if pp_size > 1
                 else [tp_size, len(first_group)])
+        if len(dp_groups) > 1:
+            dims.append(len(dp_groups))
     else:
         # Independent instances: standard topology.
         total_npu = sum(
@@ -301,7 +314,7 @@ def _normalize_network_dim_values(raw_value, num_dims, field_name):
         ) from exc
 
 
-def _sync_system_collective_dims(system_config_path, instances):
+def _sync_system_collective_dims(system_config_path, instances, endpoint_delay_ns=None):
     """Match system collective implementation arity to final topology dims."""
     with open(system_config_path) as f:
         system_config = json.load(f)
@@ -309,9 +322,44 @@ def _sync_system_collective_dims(system_config_path, instances):
     num_dims = len(_compute_network_dims(instances))
     for key in _COLLECTIVE_IMPL_KEYS:
         system_config[key] = ["ring"] * num_dims
+    if endpoint_delay_ns is not None:
+        if type(endpoint_delay_ns) is not int or endpoint_delay_ns < 0:
+            raise ValueError("endpoint_delay_ns must be a nonnegative integer")
+        system_config["endpoint-delay"] = endpoint_delay_ns
 
     with open(system_config_path, "w", encoding="utf-8") as f:
         json.dump(system_config, f, ensure_ascii=False, indent=2)
+
+
+def _calibrated_physical_edges(physical_network, instances, scope, link_bw, link_latency):
+    """Find the direct GPU links covered by the local two-rank TP fit."""
+    if (scope is None or scope["ranks"] != 2 or not instances
+            or not isinstance(link_bw, (int, float))
+            or not isinstance(link_latency, (int, float))
+            or any(instance["tp_size"] != 2 or instance["num_npus"] != 2
+                   or instance["ep_total"] > 2 or instance["dp_group_size"] != 1
+                   or instance["pd_type"] is not None for instance in instances)):
+        return None
+    mapping = physical_network["rank_to_node"]
+    if len(mapping) != 2 * len(instances) or len(set(mapping)) != len(mapping):
+        return None
+    kinds = {node["id"]: node["kind"] for node in physical_network["nodes"]}
+    if any(kinds.get(node) != "gpu" for node in mapping):
+        return None
+    edges = physical_network["links"]
+    selected = []
+    for start in range(0, len(mapping), 2):
+        pair = set(mapping[start:start + 2])
+        matches = [index for index, edge in enumerate(edges)
+                   if {edge["source"], edge["target"]} == pair]
+        if len(matches) != 1:
+            return None
+        edge = edges[matches[0]]
+        if (not math.isclose(edge["bandwidth_bytes_per_s"], link_bw * 2**30, rel_tol=1e-9)
+                or not math.isclose(edge["latency_ns"], link_latency, rel_tol=1e-9, abs_tol=1e-9)):
+            return None
+        selected.append(matches[0])
+    return selected
 
 
 # parse cluster configuration from JSON file and build config file for astra-sim
@@ -351,11 +399,12 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
     if len(nodes) != num_nodes:
         raise ValueError(f"Number of nodes ({len(nodes)}) does not match 'num_nodes' ({num_nodes}).")
 
-    if cluster_config.get("link_bw") is None or cluster_config.get("link_latency") is None:
+    if cluster_config.get("physical_network") is None and (
+            cluster_config.get("link_bw") is None or cluster_config.get("link_latency") is None):
         raise KeyError("Both 'link_bw' and 'link_latency' must be specified in the cluster configuration.")
     
-    link_bw = cluster_config["link_bw"]
-    link_latency = cluster_config["link_latency"]
+    link_bw = cluster_config.get("link_bw")
+    link_latency = cluster_config.get("link_latency")
 
     # Memory required keys
     mem_required_keys = ["mem_size", "mem_bw", "mem_latency"]
@@ -571,7 +620,7 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
                     system_config = json.load(f)
 
                 # sync local-mem-bw in system config with npu_mem bw
-                system_config["local-mem-bw"] = int(npu_mem["mem_bw"])
+                system_config["local-mem-bw"] = npu_mem["mem_bw"]
 
                 with open(system_config_path, "w", encoding="utf-8") as f:
                     json.dump(system_config, f, ensure_ascii=False, indent=2)
@@ -684,14 +733,59 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
     # Resolve DP groups across all instances.
     _resolve_dp_groups(total_instances)
 
+    # The fitted curves describe each local TP group, not the number of
+    # independent replicas. They cannot describe larger collective groups,
+    # pipeline/disaggregated traffic, or a different fitted endpoint delay.
+    scope = cluster_config.get("collective_scope")
+    physical_network = deepcopy(cluster_config.get("physical_network"))
+    calibrated_edges = None
+    if scope is not None:
+        if num_nodes != 1 or any(
+                instance["tp_size"] != scope["ranks"]
+                or instance["num_npus"] != scope["ranks"]
+                or instance["ep_total"] > scope["ranks"]
+                or instance["dp_group_size"] > 1
+                or instance["pd_type"] is not None
+                for instance in total_instances):
+            raise ValueError("hardware.yaml collective_scope must match every local TP instance topology")
+        if cluster_config.get("endpoint_delay_ns") != scope["endpoint_delay_ns"]:
+            raise ValueError("hardware.yaml collective_scope must match endpoint_delay_ns; rebase the effective latency")
+        if physical_network is not None:
+            calibrated_edges = _calibrated_physical_edges(
+                physical_network, total_instances, scope, link_bw, link_latency)
+            if calibrated_edges is None:
+                raise ValueError("hardware.yaml collective_scope requires matching direct physical TP links")
+
     # Keep collective implementation arity aligned with the final global
     # ASTRA-Sim topology, while preserving the default ring implementation.
-    _sync_system_collective_dims(system_config_path, total_instances)
+    _sync_system_collective_dims(system_config_path, total_instances,
+                                 cluster_config.get("endpoint_delay_ns"))
 
     # Generate the final ASTRA-Sim input files after all instances are known.
     collective_links = cluster_config.get("collective_links")
+    if physical_network is not None and collective_links:
+        if calibrated_edges is None:
+            raise ValueError("Physical collective links require a matching collective_scope; otherwise set per-edge collective_overrides")
+        overrides = {}
+        for operation, settings in collective_links.items():
+            if (operation not in {"all_reduce", "all_gather", "reduce_scatter"}
+                    or not isinstance(settings, dict) or not settings
+                    or set(settings) - {"link_bw", "link_latency"}):
+                raise ValueError(f"Invalid calibrated collective link: {operation!r}")
+            bandwidth = settings.get("link_bw", link_bw)
+            latency = settings.get("link_latency", link_latency)
+            if (isinstance(bandwidth, bool) or not isinstance(bandwidth, (int, float))
+                    or not math.isfinite(bandwidth) or bandwidth <= 0
+                    or isinstance(latency, bool) or not isinstance(latency, (int, float))
+                    or not math.isfinite(latency) or latency < 0):
+                raise ValueError("Physical calibrated collective links require scalar finite bandwidth and latency")
+            overrides[operation] = {"bandwidth_bytes_per_s": bandwidth * 2**30,
+                                    "latency_ns": latency}
+        for index in calibrated_edges:
+            physical_network["links"][index]["collective_overrides"] = deepcopy(overrides)
     _create_network_config(network_config_path, total_instances, link_bw, link_latency,
-                           collective_links)
+                           collective_links if physical_network is None else None,
+                           physical_network)
     with open(memory_config_path, "w", encoding="utf-8") as f:
         json.dump(memory_config, f, ensure_ascii=False, indent=2)
     _validate_memory_config(memory_config_path, placement, enable_local_offloading)
@@ -718,6 +812,9 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
         "link_bw": link_bw,
         "link_latency": link_latency,
         "collective_links": collective_links,
+        "endpoint_delay_ns": cluster_config.get("endpoint_delay_ns"),
+        "collective_scope": scope,
+        "physical_network": physical_network,
         "inputs_root": inputs_root,
         "network_config_path": network_config_path,
         "system_config_path": system_config_path,
@@ -729,7 +826,7 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
 
 # generates topology according to the input arguments
 def _create_network_config(network_config_path, instances, link_bw, link_latency,
-                           collective_links=None):
+                           collective_links=None, physical_network=None):
     """Create ASTRA-Sim network topology config.
 
     Topology dimensions:
@@ -739,12 +836,22 @@ def _create_network_config(network_config_path, instances, link_bw, link_latency
     """
     dims = _compute_network_dims(instances)
     num_dims = len(dims)
+    # The logical topology only expands collectives in physical-graph mode.
+    # Native send() uses edge weights, and dimension-bandwidth schedulers are
+    # explicitly rejected by the physical NetworkApi rather than using these
+    # structural constructor values as performance inputs.
+    dimension_bw = 1 if physical_network is not None else link_bw
+    dimension_latency = 0 if physical_network is not None else link_latency
     topology_data = {
         "topology": FlowStyleList(["FullyConnected"] * num_dims),
         "npus_count": FlowStyleList(dims),
-        "bandwidth": _normalize_network_dim_values(link_bw, num_dims, "link_bw"),
-        "latency": _normalize_network_dim_values(link_latency, num_dims, "link_latency"),
+        "bandwidth": _normalize_network_dim_values(dimension_bw, num_dims, "link_bw"),
+        "latency": _normalize_network_dim_values(dimension_latency, num_dims, "link_latency"),
     }
+    if physical_network is not None:
+        if collective_links:
+            raise ValueError("physical_network must use per-edge collective_overrides")
+        topology_data["physical_network"] = physical_network
 
     # Validate every override before publishing any file. Only timing changes:
     # rank dimensions, topology and the bytes emitted by collectives stay fixed.

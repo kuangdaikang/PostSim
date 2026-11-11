@@ -81,6 +81,7 @@ from verl.workers.config import HFModelConfig, McoreEngineConfig, McoreOptimizer
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
 from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+from .parallel_context import ModelParallelContext, use_model_parallel_context
 from .utils import set_random_seed
 
 logger = logging.getLogger(__file__)
@@ -237,23 +238,15 @@ class MegatronEngine(BaseEngine):
             apply_patch_megatron_recomputation_backward()
 
     def _init_device_mesh(self):
-        # TODO: set different parallelism for actor, critic, ref
+        fields = ("tensor_model_parallel_size", "pipeline_model_parallel_size",
+                  "virtual_pipeline_model_parallel_size", "context_parallel_size",
+                  "expert_model_parallel_size", "expert_tensor_parallel_size", "dynamic_context_parallel")
+        key = (id(torch.distributed.group.WORLD), *(getattr(self.engine_config, field) for field in fields))
+        self._parallel_context = ModelParallelContext.get(key, self._initialize_device_mesh)
+
+    def _initialize_device_mesh(self):
         if self.engine_config.dynamic_context_parallel:
             get_megatron_dynamic_cp_scheduler_cls()
-
-        if mpu.is_initialized():
-            if self.engine_config.dynamic_context_parallel:
-                dpcp_size = mpu.get_data_parallel_world_size(with_context_parallel=True)
-                _validate_dcp_world_size(dpcp_size)
-                try:
-                    mpu.get_dynamic_data_context_parallel_groups(group_size=1)
-                except (KeyError, AssertionError, AttributeError) as exc:
-                    raise RuntimeError(
-                        "Dynamic CP is enabled on this engine, but Megatron model-parallel state was already "
-                        "initialized without dynamic DPxCP groups. Enable dynamic_context_parallel consistently "
-                        "on every colocated Megatron engine (for example the reference model)."
-                    ) from exc
-            return
 
         extra_args = dict()
 
@@ -506,7 +499,11 @@ class MegatronEngine(BaseEngine):
             else:
                 allowed_mismatched_params = []
                 if self.is_value_model:
-                    allowed_mismatched_params = ["output_layer.weight"]
+                    allowed_mismatched_params = [
+                        "language_model.output_layer.weight"
+                        if hasattr(self.model_config.hf_config, "vision_config")
+                        else "output_layer.weight"
+                    ]
                 self.bridge.load_hf_weights(
                     module, self.model_config.local_path, allowed_mismatched_params=allowed_mismatched_params
                 )
@@ -565,6 +562,7 @@ class MegatronEngine(BaseEngine):
     def is_optimizer_offload_enabled(self) -> bool:
         return self._is_offload_optimizer
 
+    @use_model_parallel_context
     def is_mp_src_rank_with_outputs(self):
         return (
             mpu.get_tensor_model_parallel_rank() == 0
@@ -573,6 +571,7 @@ class MegatronEngine(BaseEngine):
             and (not self.engine_config.dynamic_context_parallel or mpu.get_data_parallel_rank() == 0)
         )
 
+    @use_model_parallel_context
     def initialize(self):
         self._hf_export_tasks = None
         self._build_tf_config()
@@ -676,6 +675,7 @@ class MegatronEngine(BaseEngine):
         """
         return EngineEvalModeCtx(self, **kwargs)
 
+    @use_model_parallel_context
     def optimizer_zero_grad(self):
         """
         Zero out gradients of all parameters before starting a new backward pass.
@@ -686,6 +686,7 @@ class MegatronEngine(BaseEngine):
             # if use distributed optimizer, zero grad buffer will be handled by optimizer
             chunk.zero_grad_buffer()
 
+    @use_model_parallel_context
     def optimizer_step(self):
         """
         Perform an optimization step to update model parameters based on accumulated gradients.
@@ -707,6 +708,7 @@ class MegatronEngine(BaseEngine):
 
         return grad_norm
 
+    @use_model_parallel_context
     def lr_scheduler_step(self):
         """
         Advance the learning rate scheduler by one step.
@@ -719,6 +721,7 @@ class MegatronEngine(BaseEngine):
         self.lr_scheduler.step(1)
         return get_megatron_last_lr(self.optimizer)
 
+    @use_model_parallel_context
     def to(self, device: str, model: bool = True, optimizer: bool = True, grad: bool = True):
         """
         Move model parameters, optimizer states, or both to the specified device.
@@ -747,30 +750,36 @@ class MegatronEngine(BaseEngine):
         else:
             raise ValueError(f"Invalid device type: {device}")
 
+    @use_model_parallel_context
     def get_data_parallel_rank(self):
         if self.engine_config.dynamic_context_parallel:
             # in order to let every dp-cp group has full data to split, we set dp=1
             return 0
         return mpu.get_data_parallel_rank()
 
+    @use_model_parallel_context
     def get_data_parallel_size(self):
         if self.engine_config.dynamic_context_parallel:
             # in order to let every dp-cp group has full data to split, we set dp=1
             return 1
         return mpu.get_data_parallel_world_size()
 
+    @use_model_parallel_context
     def get_data_parallel_group(self):
         if self.engine_config.dynamic_context_parallel:
             # The replicated DCP batch is one logical data-parallel replica.
             return mpu.get_dynamic_data_context_parallel_groups(group_size=1)
         return mpu.get_data_parallel_group()
 
+    @use_model_parallel_context
     def get_model_parallel_group(self):
         return mpu.get_model_parallel_group()
 
+    @use_model_parallel_context
     def get_context_parallel_group(self):
         return mpu.get_context_parallel_group()
 
+    @use_model_parallel_context
     def save_checkpoint(
         self,
         local_path: str,
@@ -798,6 +807,7 @@ class MegatronEngine(BaseEngine):
         if self._is_offload_param:
             offload_megatron_model_to_cpu(self.module)
 
+    @use_model_parallel_context
     def load_checkpoint(
         self, local_path: str, hdfs_path: str | None = None, del_local_after_load: bool = True, **kwargs
     ) -> None:
@@ -831,6 +841,7 @@ class MegatronEngine(BaseEngine):
             return input_ids.offsets()[-1]
         return torch.tensor(input_ids.numel(), device=input_ids.device)
 
+    @use_model_parallel_context
     def forward_backward_batch(self, data: TensorDict, loss_function: Callable, forward_only=False) -> Any:
         self._distillation_use_topk_active = tu.get_non_tensor_data(data, key="distillation_use_topk", default=False)
         tu.assign_non_tensor(data, sp_size=self.engine_config.context_parallel_size)
@@ -1030,6 +1041,7 @@ class MegatronEngine(BaseEngine):
             self._hf_export_tasks = self.bridge.get_conversion_tasks(self.module)
         return self._hf_export_tasks
 
+    @use_model_parallel_context
     def get_per_tensor_param(self, base_sync_done=False, **kwargs):
         peft_config = None
         non_merge_lora_sync = self.peft_cls is not None and not self.model_config.lora.get("merge", False)
@@ -1060,7 +1072,7 @@ class MegatronEngine(BaseEngine):
 
             per_tensor_param = export_qat_weights(per_tensor_param, self.module, self._qat_config.mode, self.bridge)
 
-        return per_tensor_param, peft_config
+        return self._parallel_context.iterate(per_tensor_param), peft_config
 
     def _mcore_export_index(self):
         """Build (once) the per-parameter delta export index: geometry specs and
@@ -1081,6 +1093,7 @@ class MegatronEngine(BaseEngine):
             self._delta_export_by_name = {rec.megatron_name: rec for rec in index}
         return index
 
+    @use_model_parallel_context
     def get_per_tensor_param_shard(self, **kwargs):
         """Yield each rank's *local* mcore shard ``(name, local_flat_bf16,
         ShardSpec)`` -- the spec carries only the wire merge group (the
@@ -1101,7 +1114,7 @@ class MegatronEngine(BaseEngine):
                     local = local.to(torch.bfloat16)
                 yield rec.megatron_name, local.reshape(-1), rec.spec
 
-        return _gen(), None
+        return self._parallel_context.iterate(_gen()), None
 
     def _hf_delta_entry(self, name, spec, place, lidx, lval):
         """mcore's per-param entry builder: probe the bridge's own converter
@@ -1113,6 +1126,7 @@ class MegatronEngine(BaseEngine):
         rec = self._delta_export_by_name[name]
         return mcore_hf_delta_entry(rec, place, lidx, lval, self._delta_slot_cache)
 
+    @use_model_parallel_context
     def get_per_tensor_param_delta_shard(self, **kwargs):
         """Yield the delta engine's steady payloads -- FINAL HF-coordinate entries
         per mcore parameter (see the FSDP engine's method of the same name for the
@@ -1122,7 +1136,7 @@ class MegatronEngine(BaseEngine):
 
         self._delta_shard_snap = getattr(self, "_delta_shard_snap", {})
         gen, _ = self.get_per_tensor_param_shard()
-        return hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry), None
+        return self._parallel_context.iterate(hf_delta_export(gen, self._delta_shard_snap, self._hf_delta_entry)), None
 
     def disable_adapter(self) -> ContextManager:
         return self.peft_cls.disable_adapter(self.module)
@@ -1140,6 +1154,7 @@ class EngineEvalModeCtx(BaseEngineCtx):
 
     def __enter__(self):
         assert isinstance(self.engine, MegatronEngine)
+        self.engine._parallel_context.activate()
         super().__enter__()
         # mcore module is a list of model chunk in each vpp stage
         for module in self.engine.module:
@@ -1156,6 +1171,7 @@ class EngineTrainModeCtx(BaseEngineCtx):
 
     def __enter__(self):
         assert isinstance(self.engine, MegatronEngine)
+        self.engine._parallel_context.activate()
         super().__enter__()
         # mcore module is a list of model chunk in each vpp stage
         for module in self.engine.module:

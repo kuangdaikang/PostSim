@@ -278,7 +278,8 @@ class FSDPEngineConfig(EngineConfig):
     """
 
     # ulysses_sequence_parallel_size is mutable for backward compatibility
-    _mutable_fields = EngineConfig._mutable_fields | {"ulysses_sequence_parallel_size"}
+    _mutable_fields = EngineConfig._mutable_fields | {"ulysses_sequence_parallel_size", "freeze_vision_tower"}
+    freeze_vision_tower: bool = False
 
     # fsdp specific flags
     wrap_policy: dict[str, Any] = field(default_factory=dict)

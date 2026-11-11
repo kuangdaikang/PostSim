@@ -1,0 +1,80 @@
+{
+  "scope": "Official Qwen3-30B-A3B-Instruct-2507 synchronous PPO with independent Qwen3-8B critic; eight-rank mechanism example, not accuracy validation",
+  "model_name": "Qwen/Qwen3-30B-A3B-Instruct-2507",
+  "model_config": "architectures/qwen3_30b_a3b_2507.json",
+  "workload": "../workloads/qwen3_moe_fixed_2rounds.json",
+  "input_order": "fixed_workload_input",
+  "logprob_kernel": "flash_cross_entropy",
+  "verl": {
+    "algorithm.adv_estimator": "gae",
+    "trainer.use_v1": true,
+    "trainer.v1.trainer_mode": "sync",
+    "trainer.balance_batch": false,
+    "data.train_batch_size": 2,
+    "actor_rollout_ref.actor.strategy": "megatron",
+    "actor_rollout_ref.actor.use_kl_loss": true,
+    "actor_rollout_ref.actor.ppo_mini_batch_size": 2,
+    "actor_rollout_ref.actor.ppo_epochs": 1,
+    "actor_rollout_ref.actor.shuffle": false,
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": 1,
+    "actor_rollout_ref.rollout.name": "vllm",
+    "actor_rollout_ref.rollout.n": 4,
+    "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": 1,
+    "actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu": 1,
+    "actor_rollout_ref.rollout.tensor_model_parallel_size": 2,
+    "actor_rollout_ref.actor.megatron.tensor_model_parallel_size": 2,
+    "actor_rollout_ref.actor.megatron.expert_model_parallel_size": 4,
+    "actor_rollout_ref.actor.megatron.override_transformer_config.recompute_granularity": null,
+    "actor_rollout_ref.rollout.data_parallel_size": 4,
+    "actor_rollout_ref.rollout.expert_parallel_size": 8,
+    "actor_rollout_ref.rollout.max_model_len": 1024,
+    "critic.enable": true,
+    "critic.strategy": "megatron",
+    "critic.shuffle": false,
+    "critic.ppo_mini_batch_size": 2,
+    "critic.ppo_epochs": 1,
+    "critic.megatron.tensor_model_parallel_size": 2,
+    "critic.megatron.expert_model_parallel_size": 1,
+    "critic.megatron.use_dynamic_bsz": false,
+    "critic.megatron.micro_batch_size_per_gpu": 1,
+    "critic.megatron.infer_micro_batch_size_per_gpu": 1,
+    "critic.megatron.override_transformer_config.recompute_granularity": null
+  },
+  "generation": {
+    "max_num_seqs": 8,
+    "max_num_batched_tokens": 256,
+    "gpu_memory_utilization": 0.2,
+    "block_size": 16,
+    "enable_chunked_prefill": true,
+    "long_prefill_token_threshold": 0,
+    "reserve_full_isl": true,
+    "async_scheduling": true,
+    "dtype": "bfloat16",
+    "kv_cache_dtype": "bfloat16",
+    "cudagraph": {
+      "mode": "FULL_AND_PIECEWISE",
+      "capture_sizes": [
+        1,
+        2,
+        4,
+        8
+      ],
+      "enable_sp": false
+    }
+  },
+  "sampling": {
+    "temperature": 0.7,
+    "top_k": 20,
+    "top_p": 0.8,
+    "logprobs": 0,
+    "logprobs_mode": "processed_logprobs"
+  },
+  "limitations": [
+    "Training TP2/EP4 derives dense DP4 and expert DP1; generation uses TP2/engine-DP4/EP8 on the same eight ranks.",
+    "Uniform expert routing, resident reference and optimizer, sequential verl roles; no PP/CP/offload.",
+    "Synthetic two-round workload and explicit engineering cost estimates validate execution, state and capacity mechanisms, not accuracy.",
+    "The independent dense critic uses TP2/DP4 on the same eight ranks, owns separate value/optimizer state, and is never published to the policy generation engine."
+  ],
+  "critic_model_name": "Qwen/Qwen3-8B",
+  "critic_model_config": "architectures/qwen3_8b.json"
+}

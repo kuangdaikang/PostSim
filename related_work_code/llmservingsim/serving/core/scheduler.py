@@ -37,9 +37,15 @@ class Scheduler:
                  enable_chunked_prefill=False,
                  long_prefill_token_threshold=0, cxl_mem=0, ep_size=1, kv_cache_dtype='auto',
                  npu_memory_utilization=1.0, reserve_full_isl=True,
-                 acceptance_model=None, async_scheduling=True):
+                 acceptance_model=None, async_scheduling=True,
+                 additional_weight_bytes=0, static_buffer_bytes=0):
         self.model = model
         self.config = get_config(model)
+        self.task = self.config.get("postsim_task", "generate")
+        if self.task == "classify" and (self.config.get("num_labels") != 1
+                or self.config.get("head_pooling", "LAST") != "LAST"
+                or self.config.get("head_dtype", "float32") != "float32" or acceptance_model is not None):
+            raise ValueError("Classification requires a LAST-pooled FP32 scalar head and no speculative decoding")
         self.node_id = node_id
         self.instance_id = instance_id
         self.max_num_seqs = int(max_num_seqs)
@@ -107,6 +113,7 @@ class Scheduler:
         self.inflight = []
         self.done = []
         self.batch_ids = -1
+        self.encoder_admission = None
 
         # vLLM's ``scheduler_config.async_scheduling``, True by default there.
         # It makes ``max_concurrent_batches`` 2 at pp_size 1 (``config/vllm.py``:
@@ -140,7 +147,9 @@ class Scheduler:
                                   pp_size=pp_size, kv_cache_dtype=kv_cache_dtype,
                                   npu_memory_utilization=npu_memory_utilization,
                                   num_speculative_tokens=(
-                                      acceptance_model.N if acceptance_model else 0))
+                                      acceptance_model.N if acceptance_model else 0),
+                                  additional_weight_bytes=additional_weight_bytes,
+                                  static_buffer_bytes=static_buffer_bytes)
         self.kv = self.memory.kv
 
         self.logger = get_logger(self.__class__, node_id=node_id, instance_id=instance_id)
@@ -175,6 +184,8 @@ class Scheduler:
             return None
 
         token_budget = self.max_num_batched_tokens
+        if self.encoder_admission is not None:
+            self.encoder_admission.begin_batch()
         # (request, tokens scheduled, num_computed_tokens before this step)
         scheduled = []
         preempted = []
@@ -238,6 +249,12 @@ class Scheduler:
                 i += 1
                 continue
 
+            if self.encoder_admission is not None:
+                num_new = self.encoder_admission.limit(req.id, req.num_computed_tokens, num_new)
+                if num_new <= 0:
+                    i += 1
+                    continue
+
             blocks = None
             while True:
                 blocks = self.kv.allocate_slots(req, num_new)
@@ -255,6 +272,8 @@ class Scheduler:
                 break
 
             scheduled.append((req, num_new, req.num_computed_tokens))
+            if self.encoder_admission is not None:
+                self.encoder_admission.commit(req.id, req.num_computed_tokens, num_new)
             token_budget -= num_new
             i += 1
         return token_budget
@@ -358,6 +377,11 @@ class Scheduler:
                 # admitting it now only defers a preemption. vLLM breaks here.
                 break
 
+            if self.encoder_admission is not None:
+                num_new = self.encoder_admission.limit(req.id, num_computed, num_new)
+                if num_new <= 0:
+                    break
+
             blocks = self.kv.allocate_slots(req, num_new, hit_blocks,
                                             num_npu_hit, num_lower_hit)
             if blocks is None:
@@ -377,6 +401,8 @@ class Scheduler:
             self.memory.record_prefix_stats(req)
 
             scheduled.append((req, num_new, num_computed))
+            if self.encoder_admission is not None:
+                self.encoder_admission.commit(req.id, num_computed, num_new)
             token_budget -= num_new
         return token_budget
 
@@ -481,6 +507,8 @@ class Scheduler:
         decode state" path -- the tiers are what preserve it.
         """
         self.kv.preempt(req)
+        if self.encoder_admission is not None:
+            self.encoder_admission.preempt(req.id)
         req.status = RequestStatus.PREEMPTED
         req.num_computed_tokens = 0
         # The draft belonged to a step that will not complete, and vLLM drops
@@ -581,6 +609,11 @@ class Scheduler:
         batch.requests.extend(req for req, _, _ in scheduled)
         batch.scheduled_tokens = scheduled_tokens
         batch.spec_scheduled = spec_scheduled
+        if self.task == "classify":
+            batch.pooling_request_ids = tuple(req.id for req, count, before in scheduled
+                                             if before + count >= req.original_input)
+        if self.encoder_admission is not None:
+            self.encoder_admission.build_batch(batch)
         # Written down to a victim tier off the critical path, so it carries no
         # latency -- but the bytes still cost DRAM energy.
         batch.write_through = write_through_bytes
@@ -645,6 +678,17 @@ class Scheduler:
                 # entry the first pass already freed.
                 continue
             num_new = batch.scheduled_tokens[req.id]
+            if req.task == "classify":
+                prompt_t += num_new
+                if req.id not in batch.pooling_request_ids:
+                    continue
+                req.is_init = False
+                self.kv.free(req)
+                req.add_latency(finish)
+                self._retire(req)
+                self.done.append(req)
+                end_reqs.append(req)
+                continue
             # num_computed_tokens was already advanced at schedule time.
             prefill_done_now = req.is_init and req.num_computed_tokens >= req.original_input
 
@@ -722,6 +766,8 @@ class Scheduler:
         # also the newest arrival the batch replacing it could have seen.
         self._last_batch_start = batch.batch_time
         self._last_batch_end = finish
+        if self.encoder_admission is not None:
+            self.encoder_admission.complete(batch, finish)
 
         del self.inflight[idx]
         return prompt_t, gen_t, end_reqs
@@ -740,7 +786,9 @@ class Scheduler:
         return self.batch_ids
 
     def add_request(self, req, is_init=True):
-        new_req = Request(*(req), is_init=is_init)
+        new_req = Request(*(req), is_init=is_init, task=self.task)
+        if self.task == "classify" and new_req.output != new_req.original_input:
+            raise ValueError("Classification requests must have zero generated tokens")
         # Arrival order, which phase B relies on to stop at the first request
         # that has not arrived yet. Dynamically released agentic sub-requests
         # arrive mid-run, hence insort rather than append.

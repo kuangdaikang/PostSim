@@ -1,6 +1,9 @@
 {
   "date": "2026-10-20",
   "ranks": 2,
+  "hardware_name": "NVIDIA H200 NVL",
+  "endpoint_delay_ns": 1300,
+  "parameterization": "2026-10-29: existing frozen fits rebased from endpoint 10 ns to 1300 ns without changing predicted times. For two-rank Ring, subtract 1935 ns from AllReduce phase latency and 2580 ns from AllGather phase latency. Effective phase latency includes implementation startup; it is not physical propagation. Raw measurements and fit/holdout membership are unchanged.",
   "hardware": {
     "compute_gpu": 1,
     "communication_pair": [
@@ -21,11 +24,11 @@
   "collective_links": {
     "all_reduce": {
       "link_bw": 108.344965,
-      "link_latency": 2273
+      "link_latency": 338
     },
     "all_gather": {
       "link_bw": 42.318491,
-      "link_latency": 7948
+      "link_latency": 5368
     }
   },
   "units": {

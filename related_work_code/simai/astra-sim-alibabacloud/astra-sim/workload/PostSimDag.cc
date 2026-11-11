@@ -130,28 +130,41 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
 #endif
   std::ifstream input(path);
   std::string tag, line;
-  int ranks, count;
-  if (!(input >> tag >> ranks >> count) || (tag != "POSTSIM_DAG_V1" && tag != "POSTSIM_DAG_V2") ||
-      ranks != sys->all_gpus[0] || count < ranks) {
+  int ranks, count, resources, group_count;
+  if (!(input >> tag >> ranks >> count >> resources >> group_count) || tag != "POSTSIM_DAG_V4" ||
+      ranks != sys->all_gpus[0] || count < 1 || resources < 0 || group_count < 1) {
     invalid("invalid header or GPU count");
   }
-  bool transfer_format = tag == "POSTSIM_DAG_V2";
   std::set<int> resource_ids;
-  if (transfer_format) {
+  if (resources) {
     const char* single_lp = std::getenv("POSTSIM_NATIVE_SINGLE_LP");
     if (!single_lp || std::string(single_lp) != "1") invalid("shared transfers require a single logical partition");
-    int resources;
-    if (!(input >> resources) || resources < 1) invalid("missing transfer resources");
-    for (int i = 0; i < resources; ++i) {
-      int id;
-      double bandwidth;
-      int64_t latency;
-      if (!(input >> id >> bandwidth >> latency) || id < 0 || latency < 0 ||
-          !resource_ids.insert(id).second) invalid("invalid transfer resource");
+  }
+  for (int i = 0; i < resources; ++i) {
+    int id;
+    double bandwidth;
+    int64_t latency;
+    if (!(input >> id >> bandwidth >> latency) || id < 0 || latency < 0 ||
+        !resource_ids.insert(id).second) invalid("invalid transfer resource");
 #ifdef NS3_MTP
-      host_transfers.configure(id, bandwidth, latency);
+    host_transfers.configure(id, bandwidth, latency);
 #endif
+  }
+  for (int i = 0; i < group_count; ++i) {
+    int id, size;
+    Group group;
+    if (!(input >> id >> group.strategy >> size) || id < 0 || size < 1 || groups.count(id) ||
+        (group.strategy != MockNccl::TP && group.strategy != MockNccl::DP &&
+         group.strategy != MockNccl::EP && group.strategy != MockNccl::DP_EP))
+      invalid("invalid communication group");
+    std::set<int> members;
+    for (int j = 0; j < size; ++j) {
+      int rank;
+      if (!(input >> rank) || rank < 0 || rank >= ranks || !members.insert(rank).second)
+        invalid("invalid communicator member");
+      group.members.push_back(rank);
     }
+    groups.emplace(id, std::move(group));
   }
   std::getline(input, line);
   std::set<int> identifiers;
@@ -161,7 +174,7 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
     Node node;
     int id, rank, notify, dependencies;
     if (!(row >> id >> rank >> node.kind >> node.duration >> node.bytes >>
-          node.collective >> notify >> dependencies) || id < 1 || rank < 0 ||
+          node.group >> node.sequence >> node.collective >> notify >> dependencies) || id < 1 || rank < 0 ||
         rank >= ranks || dependencies < 0 || !identifiers.insert(id).second ||
         (notify != 0 && notify != 1)) {
       invalid("invalid node fields");
@@ -169,19 +182,24 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
     node.notify = notify;
     bool timed = node.kind == "compute" || node.kind == "host";
     bool transfer = node.kind == "transfer";
-    if (timed ? (node.bytes != 0 || node.collective != -1)
-                : transfer ? (node.duration != 0 || node.bytes == 0 || node.collective != -1)
-                : (node.duration != 0 || node.bytes == 0 || node.collective < 0 ||
+    if (timed ? (node.bytes != 0 || node.collective != -1 || node.group != -1 || node.sequence != -1)
+                : transfer ? (node.duration != 0 || node.bytes == 0 || node.collective != -1 || node.group != -1 || node.sequence != -1)
+                : (node.duration != 0 || node.collective < 0 || node.sequence < 0 || !groups.count(node.group) ||
                    (node.kind != "all_reduce" && node.kind != "all_gather" &&
-                    node.kind != "reduce_scatter"))) {
+                    node.kind != "reduce_scatter" && node.kind != "all_to_all"))) {
       invalid("unsupported node kind, cost or collective");
+    }
+    if (!timed && !transfer) {
+      const auto& members = groups.at(node.group).members;
+      if (members.size() < 2 || std::find(members.begin(), members.end(), rank) == members.end())
+        invalid("collective rank is outside its communicator");
     }
     for (int j = 0; j < dependencies; ++j) {
       int parent;
       if (!(row >> parent)) invalid("missing dependency");
       node.parents.push_back(parent);
     }
-    if (transfer_format) {
+    {
       int links;
       if (!(row >> links) || links < 0) invalid("missing transfer path");
       std::set<int> unique;
@@ -193,6 +211,28 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
       }
     }
     if (transfer != !node.transfer_path.empty()) invalid("only transfers must name a resource path");
+    int peers;
+    if (!(row >> peers) || peers < 0) invalid("missing peer-byte matrix size");
+    if (peers) {
+      if (node.kind != "all_to_all" || peers != groups.at(node.group).members.size())
+        invalid("peer-byte matrix must match an AllToAll communicator");
+      node.peer_bytes.resize(peers, std::vector<uint64_t>(peers));
+      for (auto& bytes : node.peer_bytes) {
+        for (auto& value : bytes) {
+          if (!(row >> value)) invalid("missing peer-byte matrix value");
+        }
+      }
+      const auto& members = groups.at(node.group).members;
+      size_t local = std::find(members.begin(), members.end(), rank) - members.begin();
+      uint64_t total = 0;
+      for (uint64_t value : node.peer_bytes[local]) {
+        if (value > std::numeric_limits<uint64_t>::max() - total) invalid("peer-byte row overflow");
+        total += value;
+      }
+      if (total != node.bytes) invalid("AllToAll payload must equal its rank's peer-byte row");
+    } else if (!timed && !transfer && node.bytes == 0) {
+      invalid("zero collective payload requires a peer-byte matrix");
+    }
     if (row >> tag) invalid("unexpected node field");
     if (rank == sys->id) nodes.emplace(id, std::move(node));
   }
@@ -207,7 +247,7 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
     }
     if (node.remaining == 0) ready.insert(entry.first);
   }
-  if (sys->id < ranks && nodes.empty()) invalid("missing GPU graph");
+
 }
 
 void PostSimDag::call(EventType event, CallData* data) {
@@ -242,6 +282,7 @@ void PostSimDag::call(EventType event, CallData* data) {
       }
       copy_busy = false;
     } else if (nodes.at(id).kind == "host") host_busy = false;
+    else if (nodes.at(id).collective >= 0) communication_busy = false;
     else compute_busy = false;
     complete(id);
   }
@@ -258,7 +299,7 @@ void PostSimDag::transfer_finished(int id) {
 void PostSimDag::complete(int id) {
   auto& node = nodes.at(id);
   PostSimEvents::complete(sys->id, node.notification);
-  if (node.collective >= 0) ++next_collective;
+  if (node.collective >= 0) ++next_collective[node.group];
   ++completed;
   for (int child : node.children) {
     if (--nodes.at(child).remaining == 0) ready.insert(child);
@@ -273,7 +314,7 @@ void PostSimDag::issue_ready() {
     bool host = node.kind == "host";
     bool transfer = node.kind == "transfer";
     if (host ? host_busy : compute ? compute_busy : transfer ? copy_busy :
-        (communication_busy || node.collective != next_collective)) {
+        (communication_busy || node.sequence != next_collective[node.group])) {
       ++entry;
       continue;
     }
@@ -297,21 +338,27 @@ void PostSimDag::issue_ready() {
 #endif
     } else {
       communication_busy = true;
-      // This explicit context is used only while native flow models are generated.
-      sys->workload->index = node.collective;
-      const std::vector<bool> dimensions(sys->physical_dims.size(), true);
-      DataSet* dataset;
-      if (node.kind == "all_gather") {
-        // Public payload is local input; SimCCL expects the full gathered size.
-        dataset = sys->generate_all_gather(node.bytes * sys->all_gpus[0], dimensions,
-                                          SchedulingPolicy::None, node.collective);
-      } else if (node.kind == "reduce_scatter") {
-        dataset = sys->generate_reduce_scatter(node.bytes, dimensions,
-                                               SchedulingPolicy::None, node.collective);
-      } else {
-        dataset = sys->generate_all_reduce(node.bytes, dimensions,
-                                           SchedulingPolicy::None, node.collective);
+      const auto& group = groups.at(node.group);
+      if (!node.peer_bytes.empty()) {
+        size_t local = std::find(group.members.begin(), group.members.end(), sys->id) - group.members.begin();
+        bool remote = false;
+        for (size_t peer = 0; peer < group.members.size(); ++peer) {
+          if (peer != local && (node.peer_bytes[local][peer] || node.peer_bytes[peer][local])) remote = true;
+        }
+        // A self-only participant has no network flow. Keep its DAG completion
+        // event, but never fabricate a byte or skip a receive-only participant.
+        if (!remote) {
+          Tick delay = 0;
+          sys->try_register_event(this, EventType::Workload_Wait, new IntData(id), delay);
+          continue;
+        }
       }
+      ComType kind = node.kind == "all_gather" ? ComType::All_Gather :
+                     node.kind == "reduce_scatter" ? ComType::Reduce_Scatter :
+                     node.kind == "all_to_all" ? ComType::All_to_All : ComType::All_Reduce;
+      DataSet* dataset = sys->generate_postsim_collective(node.group,
+          static_cast<MockNccl::GroupType>(group.strategy), group.members,
+          kind, node.bytes, node.collective, node.peer_bytes);
       if (!dataset->active) invalid("native collective did not create streams");
       datasets.emplace(dataset->my_id, std::make_pair(id, dataset));
       dataset->set_notifier(this, EventType::Fwd_Comm_Finished);

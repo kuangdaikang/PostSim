@@ -53,6 +53,9 @@ NcclFlowModel::NcclFlowModel(
   this->logicalTopology = ring_topology;
   this->data_size = data_size;
   this->nodes_in_ring = ring_topology->get_nodes_in_ring();
+  this->explicit_receives = type == ComType::All_to_All ||
+      (type == ComType::All_Reduce && algorithm == NCCL_ALGO_RING &&
+       data_size < static_cast<uint64_t>(nodes_in_ring));
   this->parallel_reduce = 1;
   this->toggle = false;
   this->name = Name::Ring;
@@ -300,6 +303,29 @@ void NcclFlowModel::run(EventType event, CallData* data) {
 }
 
 bool NcclFlowModel::init_recv_ready() {
+  if (explicit_receives) {
+    // Peer exchanges and small-message reduction chains do not have a uniform
+    // send-first schedule. Register each actual incoming flow before execution.
+    for (const auto& entry : _flow_models) {
+      const auto& flow = entry.second;
+      if (flow.dest != id) continue;
+      sim_request request;
+      request.vnet = stream->current_queue_id;
+      request.layerNum = layer_num;
+      request.reqCount = flow.flow_size;
+      request.tag = flow.channel_id;
+      auto* data = new RecvPacketEventHadndlerData(stream, id, EventType::PacketReceived,
+          stream->current_queue_id, 1);
+      data->flowTag.child_flow_id = -1;
+      data->flowTag.current_flow_id = flow.flow_id;
+      data->flowTag.channel_id = flow.channel_id;
+      data->flowTag.tag_id = layer_num * flow.chunk_count * m_channels +
+          flow.chunk_count * flow.channel_id + flow.chunk_id;
+      stream->owner->front_end_sim_recv(0, Sys::dummy_data, flow.flow_size, UINT8,
+          flow.src, flow.channel_id, &request, &Sys::handleEvent, data);
+    }
+    return true;
+  }
   std::map<std::pair<int,std::vector<int>>,std::vector<int>> recv_ready_flows; 
   for(auto flow : _flow_models){
     if(flow.second.src!=id)  continue;
@@ -530,7 +556,8 @@ bool NcclFlowModel::ready(int channel_id, int flow_id) {
     packet = packets[std::make_pair(channel_id, flow_id)].front();
   }
   std::vector<int>recv_prevs;
-  recv_prevs = _flow_models[std::make_pair(channel_id, flow_id)].prev;
+  if (!explicit_receives)
+    recv_prevs = _flow_models[std::make_pair(channel_id, flow_id)].prev;
   for (int recv_prev : recv_prevs) {
     sim_request rcv_req;
     rcv_req.vnet = this->stream->current_queue_id;

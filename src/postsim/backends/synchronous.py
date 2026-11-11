@@ -15,9 +15,13 @@ class SynchronousBackends:
             raise Unsupported("Synchronous clock translation requires isolated role phases")
         self.event_backend = event_backend
         self.training_backend = training_backend
-        if training_backend is not None and training_backend.capabilities.ranks != event_backend.capabilities.ranks:
-            raise Unsupported("Native training and serving must use the same rank placement")
+        if training_backend is not None and not set(event_backend.capabilities.ranks) <= set(training_backend.capabilities.ranks):
+            raise Unsupported("Serving ranks must belong to the native physical GPU pool")
         self.capabilities = event_backend.capabilities
+        if training_backend is not None:
+            self.capabilities = replace(self.capabilities, ranks=training_backend.capabilities.ranks,
+                operation_kinds=tuple(dict.fromkeys(self.capabilities.operation_kinds
+                                                   + training_backend.capabilities.operation_kinds)))
         self.offset_ns = 0
         self.external_start = None
         self.elapsed_ns = 0
@@ -36,7 +40,7 @@ class SynchronousBackends:
     def execute(self, plan, *, on_operation=None):
         if self.external_start is not None:
             raise Unsupported("A graph cannot overlap another native backend's phase")
-        if self.training_backend is not None and plan.command.role in ("update", "old_log_prob", "reference", "sleep", "publish"):
+        if self.training_backend is not None and plan.command.role in ("update", "update_critic", "values", "old_log_prob", "reference", "sleep", "publish", "world_predict", "media_input", "reward_state"):
             start, native_start = self.now_ns, self.training_backend.now_ns
             with self.external_phase() as advance:
                 def observe_training(event):
@@ -62,6 +66,31 @@ class SynchronousBackends:
         if self.external_start is not None:
             raise Unsupported("A graph cannot overlap another native backend's phase")
         return self._completion(self.event_backend.execute_graph(command_id, prefix))
+
+    def execute_stream(self, command_id, bootstrap_prefix, on_ready, *, rank_groups):
+        if self.external_start is not None:
+            raise Unsupported("Generation cannot overlap another native backend's phase")
+        def ready(rank, iteration, tick):
+            return on_ready(rank, iteration, tick + self.offset_ns)
+        return self._completion(self.event_backend.execute_stream(command_id, bootstrap_prefix, ready, rank_groups=rank_groups))
+
+    @contextmanager
+    def serving_session(self, event_backend):
+        """Run another native inference session on the same serial timeline."""
+        if self.external_start is not None:
+            raise Unsupported("Inference sessions cannot overlap a native phase")
+        if not set(event_backend.capabilities.ranks) <= set(self.capabilities.ranks):
+            raise Unsupported("Inference ranks must belong to the physical resource pool")
+        previous = self.event_backend
+        start = self.now_ns
+        self.event_backend = event_backend
+        self.offset_ns = start - event_backend.now_ns
+        try:
+            yield
+        finally:
+            end = self.now_ns
+            self.event_backend = previous
+            self.offset_ns = end - previous.now_ns
 
     @contextmanager
     def external_phase(self):

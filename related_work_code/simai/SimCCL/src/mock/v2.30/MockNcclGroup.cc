@@ -25,7 +25,30 @@
 #include "MockNcclLog.h"
 using namespace std;
 namespace MockNccl {
-  MockNcclGroup::MockNcclGroup(int _ngpus,int _gpus_per_nodes,int _TP_size,int _DP_size,int _PP_size,int _EP_size,int _DP_EP_size,std::vector<int>_NVSwitch,GPUType _gpu_type):g_flow_id(0),gpu_type(_gpu_type){
+  // Flow identifiers stay unique when several explicitly registered communicators coexist.
+  int MockNcclGroup::g_flow_id = 0;
+  bool MockNcclGroup::detailed_dump_header_written = false;
+
+  MockNcclGroup::MockNcclGroup(int group_id, GroupType type,
+      const std::vector<int>& members, int gpus_per_node,
+      const std::vector<int>& switches, GPUType hardware) : gpu_type(hardware) {
+    std::set<int> nodes;
+    std::vector<int> group_switches;
+    for (int rank : members) {
+      nodes.insert(rank / gpus_per_node);
+      GroupIndex[{rank, type}] = group_id;
+    }
+    for (int node : nodes) {
+      if (node < static_cast<int>(switches.size())) {
+        group_switches.push_back(switches[node]);
+        GroupIndex[{switches[node], type}] = group_id;
+      }
+    }
+    AllGroups.emplace(group_id, GroupInfo(group_id, type, nodes.size(),
+                                        members.size(), members, group_switches));
+  }
+
+  MockNcclGroup::MockNcclGroup(int _ngpus,int _gpus_per_nodes,int _TP_size,int _DP_size,int _PP_size,int _EP_size,int _DP_EP_size,std::vector<int>_NVSwitch,GPUType _gpu_type):gpu_type(_gpu_type){
     /*init groups
     */
     MockNcclLog *NcclLog = MockNcclLog::getInstance();
@@ -323,7 +346,11 @@ namespace MockNccl {
       }
       return presult;
     } else {
-      flow_models[flow_model_name] = genFlowModels(type,rank,op,data_size);
+      auto peer_bytes = postsim_peer_bytes.find(layer_num);
+      if (op == AstraSim::ComType::All_to_All && peer_bytes != postsim_peer_bytes.end())
+        flow_models[flow_model_name] = genAlltoAllFlowModels(type, rank, data_size, peer_bytes->second);
+      else
+        flow_models[flow_model_name] = genFlowModels(type,rank,op,data_size);
       FlowName2nums[flow_model_name]= 1;
       // Switch: SIMAI_DUMP_DETAILED_FLOWS (default "1" = enabled, preserves existing behavior).
       // Set to "0" to skip generating ncclFlowModel_detailed_flows.csv. This dump only
@@ -472,7 +499,8 @@ namespace MockNccl {
     return rank2pflowmodels;
   }
 
-  std::map<int,std::shared_ptr<FlowModels>> MockNcclGroup::genAlltoAllFlowModels(GroupType type, int rank, uint64_t data_size){
+  std::map<int,std::shared_ptr<FlowModels>> MockNcclGroup::genAlltoAllFlowModels(GroupType type, int rank, uint64_t data_size,
+      const std::vector<std::vector<uint64_t>>& peer_bytes){
     FlowModels result = {};
     std::map<int,FlowModels>rank2flowmodels;
     std::map<int,std::shared_ptr<FlowModels>>rank2pflowmodels;
@@ -506,7 +534,9 @@ namespace MockNccl {
       }
       for(int j=0;j<gp_info.Ranks.size();j++){
         if(i == j ) continue;
-        tmp_result = SingleFlow(g_flow_id,gp_info.Ranks[i],gp_info.Ranks[j],chunksize,prev,{},{},0,0,1,"RING");
+        uint64_t peer_size = peer_bytes.empty() ? chunksize : peer_bytes[i][j];
+        if (!peer_bytes.empty() && peer_size == 0) continue;
+        tmp_result = SingleFlow(g_flow_id,gp_info.Ranks[i],gp_info.Ranks[j],peer_size,prev,{},{},0,0,1,"RING");
         result[std::make_pair(0, g_flow_id)] = tmp_result;
         g_flow_id++;
       }
@@ -1320,6 +1350,31 @@ namespace MockNccl {
       gp_info = AllGroups[gp_idx];
     }
     nranks = gp_info.nRanks;
+    if (data_size < static_cast<uint64_t>(nranks)) {
+      // A scalar may be smaller than the rank count. Preserve its full payload
+      // through a reduction chain, then circulate the result on the same ring.
+      // Splitting into equal byte chunks would otherwise erase the collective.
+      const auto& ring = ringchannels.begin()->second;
+      const int channel = ringchannels.begin()->first;
+      const int steps = 2 * (nranks - 1);
+      int current = ring.begin()->first;
+      int parent = -1;
+      for (int step = 0; step < steps; ++step) {
+        const int next = ring.at(current)[1];
+        const int flow_id = g_flow_id++;
+        SingleFlow flow(flow_id, current, next, data_size, {ring.at(current)[0]},
+            parent < 0 ? std::vector<int>{} : std::vector<int>{parent},
+            step + 1 < steps ? std::vector<int>{flow_id + 1} : std::vector<int>{},
+            channel, step, steps, "RING");
+        rank2flowmodels[current][{channel, flow_id}] = flow;
+        rank2flowmodels[next][{channel, flow_id}] = flow;
+        parent = flow_id;
+        current = next;
+      }
+      for (auto& entry : rank2flowmodels)
+        rank2pflowmodels[entry.first] = std::make_shared<FlowModels>(std::move(entry.second));
+      return rank2pflowmodels;
+    }
     bool PXN_ENABLE = false;
     const char* PXN_ENV = std::getenv("AS_PXN_ENABLE");
     if (PXN_ENV && strcmp(PXN_ENV, "1") == 0) {
@@ -1963,6 +2018,9 @@ namespace MockNccl {
     }
     gp_idx = GroupIndex[std::make_pair(rank,type)];
     gp_info = AllGroups[gp_idx];
+    // Direct GPU links have no NVSwitch; communicator initialization still
+    // asks for NVLS channels even when the selected collective uses Ring.
+    if (gp_info.NVSwitchs.empty()) return {};
     if (gp_info.nNodes > 1) {
       NcclLog->writeLog(NcclLogLevel::DEBUG," %d","error NVLS ALGO dont");
       return {};

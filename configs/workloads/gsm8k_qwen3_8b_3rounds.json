@@ -1,0 +1,208 @@
+{
+  "rounds": [
+    {
+      "samples": [
+        {
+          "sample_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02_0_0",
+          "group_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02",
+          "prompt_tokens": 66,
+          "output_tokens": 107
+        },
+        {
+          "sample_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02_1_0",
+          "group_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02",
+          "prompt_tokens": 66,
+          "output_tokens": 114
+        },
+        {
+          "sample_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_3_0",
+          "group_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d",
+          "prompt_tokens": 58,
+          "output_tokens": 163
+        },
+        {
+          "sample_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_0_0",
+          "group_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d",
+          "prompt_tokens": 58,
+          "output_tokens": 200
+        },
+        {
+          "sample_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02_2_0",
+          "group_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02",
+          "prompt_tokens": 66,
+          "output_tokens": 110
+        },
+        {
+          "sample_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02_3_0",
+          "group_id": "a6d0b4df-939d-4b4c-8b09-765679b70e02",
+          "prompt_tokens": 66,
+          "output_tokens": 124
+        },
+        {
+          "sample_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_2_0",
+          "group_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d",
+          "prompt_tokens": 58,
+          "output_tokens": 169
+        },
+        {
+          "sample_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_1_0",
+          "group_id": "43a7dc43-70fe-4260-ae9c-3cc7de77b30d",
+          "prompt_tokens": 58,
+          "output_tokens": 172
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "a6d0b4df-939d-4b4c-8b09-765679b70e02_0_0",
+              "a6d0b4df-939d-4b4c-8b09-765679b70e02_1_0",
+              "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_3_0",
+              "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_0_0",
+              "a6d0b4df-939d-4b4c-8b09-765679b70e02_2_0",
+              "a6d0b4df-939d-4b4c-8b09-765679b70e02_3_0",
+              "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_2_0",
+              "43a7dc43-70fe-4260-ae9c-3cc7de77b30d_1_0"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "samples": [
+        {
+          "sample_id": "6b23c72a-c97e-4b19-94ea-9f556c711571_2_0",
+          "group_id": "6b23c72a-c97e-4b19-94ea-9f556c711571",
+          "prompt_tokens": 81,
+          "output_tokens": 180
+        },
+        {
+          "sample_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_1_0",
+          "group_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0",
+          "prompt_tokens": 88,
+          "output_tokens": 201
+        },
+        {
+          "sample_id": "6b23c72a-c97e-4b19-94ea-9f556c711571_1_0",
+          "group_id": "6b23c72a-c97e-4b19-94ea-9f556c711571",
+          "prompt_tokens": 81,
+          "output_tokens": 226
+        },
+        {
+          "sample_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_0_0",
+          "group_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0",
+          "prompt_tokens": 88,
+          "output_tokens": 244
+        },
+        {
+          "sample_id": "6b23c72a-c97e-4b19-94ea-9f556c711571_3_0",
+          "group_id": "6b23c72a-c97e-4b19-94ea-9f556c711571",
+          "prompt_tokens": 81,
+          "output_tokens": 188
+        },
+        {
+          "sample_id": "6b23c72a-c97e-4b19-94ea-9f556c711571_0_0",
+          "group_id": "6b23c72a-c97e-4b19-94ea-9f556c711571",
+          "prompt_tokens": 81,
+          "output_tokens": 191
+        },
+        {
+          "sample_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_3_0",
+          "group_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0",
+          "prompt_tokens": 88,
+          "output_tokens": 222
+        },
+        {
+          "sample_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_2_0",
+          "group_id": "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0",
+          "prompt_tokens": 88,
+          "output_tokens": 245
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "6b23c72a-c97e-4b19-94ea-9f556c711571_2_0",
+              "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_1_0",
+              "6b23c72a-c97e-4b19-94ea-9f556c711571_1_0",
+              "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_0_0",
+              "6b23c72a-c97e-4b19-94ea-9f556c711571_3_0",
+              "6b23c72a-c97e-4b19-94ea-9f556c711571_0_0",
+              "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_3_0",
+              "c0e41f7d-3bf2-493f-86a8-b3ae63ea95b0_2_0"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "samples": [
+        {
+          "sample_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e_3_0",
+          "group_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e",
+          "prompt_tokens": 53,
+          "output_tokens": 212
+        },
+        {
+          "sample_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e_1_0",
+          "group_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e",
+          "prompt_tokens": 53,
+          "output_tokens": 237
+        },
+        {
+          "sample_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb_2_0",
+          "group_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb",
+          "prompt_tokens": 92,
+          "output_tokens": 315
+        },
+        {
+          "sample_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb_0_0",
+          "group_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb",
+          "prompt_tokens": 92,
+          "output_tokens": 338
+        },
+        {
+          "sample_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e_2_0",
+          "group_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e",
+          "prompt_tokens": 53,
+          "output_tokens": 163
+        },
+        {
+          "sample_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e_0_0",
+          "group_id": "655a61fe-7a21-4f69-b042-350dbb1b5d3e",
+          "prompt_tokens": 53,
+          "output_tokens": 242
+        },
+        {
+          "sample_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb_1_0",
+          "group_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb",
+          "prompt_tokens": 92,
+          "output_tokens": 336
+        },
+        {
+          "sample_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb_3_0",
+          "group_id": "9cfa1763-b5f6-4437-9399-c9915975bcdb",
+          "prompt_tokens": 92,
+          "output_tokens": 352
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "655a61fe-7a21-4f69-b042-350dbb1b5d3e_3_0",
+              "655a61fe-7a21-4f69-b042-350dbb1b5d3e_1_0",
+              "9cfa1763-b5f6-4437-9399-c9915975bcdb_2_0",
+              "9cfa1763-b5f6-4437-9399-c9915975bcdb_0_0",
+              "655a61fe-7a21-4f69-b042-350dbb1b5d3e_2_0",
+              "655a61fe-7a21-4f69-b042-350dbb1b5d3e_0_0",
+              "9cfa1763-b5f6-4437-9399-c9915975bcdb_1_0",
+              "9cfa1763-b5f6-4437-9399-c9915975bcdb_3_0"
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

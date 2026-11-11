@@ -17,7 +17,7 @@ class RequestStatus(Enum):
 
 # class that manages request of astra-sim
 class Request:
-    def __init__(self, id, model, input, output, arrival, instance_id, input_hash_ids=None, output_hash_ids=None, is_init=True):
+    def __init__(self, id, model, input, output, arrival, instance_id, input_hash_ids=None, output_hash_ids=None, is_init=True, task="generate"):
         self.id = id
         self.model = model
         self.input = input  # Always keep original input length
@@ -25,6 +25,7 @@ class Request:
         self.arrival = arrival
         self.instance_id = instance_id
         self.is_init = is_init
+        self.task = task
         self.original_input = input
         self.num_computed_tokens = 0  # Tracks actual computed tokens (vLLM style)
         # Sequence length reached so far: prompt + generated. This is vLLM's
@@ -37,8 +38,8 @@ class Request:
         self.end_time = -1
         self.latency = -1
         self.queuing_delay = -1
-        self.ttft = -1
-        self.tpot = -1
+        self.ttft = None if task == "classify" else -1
+        self.tpot = None if task == "classify" else -1
         self.itl = []
         self.recent_end = 0
 
@@ -85,11 +86,14 @@ class Request:
         self.end_time = end_time
         self.latency = self.end_time - self.arrival
         self.input = self.original_input
+        if self.task == "classify":
+            self.ttft = self.tpot = None
+            return
         if self.output == self.input + 1:
             self.tpot = 0
         else:
             self.tpot = (self.latency - self.ttft) // (self.output - self.input - 1)
-    
+
     def add_itl(self, current): # 
         self.itl.append(current - self.recent_end)
         self.recent_end = current
@@ -181,6 +185,8 @@ class Batch:
         # rewrites the request's own fields for the step it is building.
         self.scheduled_tokens = None
         self.spec_scheduled = {}
+        # Request IDs whose last prompt token is computed by this batch.
+        self.pooling_request_ids = ()
     def log(self):
         print("-------------------------Batch Log------------------------")
         for key in self.__dict__.keys():
@@ -190,4 +196,4 @@ class Batch:
         for req in self.requests:
             req.log()
         print("----------------------------------------------------------")
-    
+

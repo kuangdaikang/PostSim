@@ -638,15 +638,24 @@ def patch_valuehead_model(model) -> None:
     model._no_split_modules = getattr(model.pretrained_model, "_no_split_modules", [])
 
 
-def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_code):
+def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_code,
+                         attn_implementation="flash_attention_2"):
     from transformers import AutoModelForCausalLM, AutoModelForTokenClassification
+
+    if model_config.model_type == "qwen3_vl":
+        from verl.models.transformers.qwen3_vl_value import Qwen3VLForTokenClassification
+
+        return Qwen3VLForTokenClassification.from_pretrained(
+            local_path, torch_dtype=torch_dtype, config=model_config,
+            attn_implementation=attn_implementation,
+        )
 
     try:
         model = AutoModelForTokenClassification.from_pretrained(
             pretrained_model_name_or_path=local_path,
             torch_dtype=torch_dtype,
             config=model_config,
-            attn_implementation="flash_attention_2",
+            attn_implementation=attn_implementation,
             trust_remote_code=trust_remote_code,
         )
         return model
@@ -671,7 +680,7 @@ def load_valuehead_model(local_path, torch_dtype, model_config, trust_remote_cod
         pretrained_model_name_or_path=local_path,
         torch_dtype=torch_dtype,
         config=model_config,
-        attn_implementation="flash_attention_2",
+        attn_implementation=attn_implementation,
         trust_remote_code=trust_remote_code,
     )
     # vlm models

@@ -121,3 +121,10 @@ def unfuse_moe_params(weights, model_type: str | None = None):
             continue
 
         yield name, tensor
+
+
+def freeze_vision_tower(module):
+    """Freeze the complete Qwen3-VL frontend before FSDP wraps its parameters."""
+    if module.config.model_type != "qwen3_vl":
+        raise ValueError("FSDP freeze_vision_tower currently supports Qwen3-VL")
+    module.model.visual.requires_grad_(False)

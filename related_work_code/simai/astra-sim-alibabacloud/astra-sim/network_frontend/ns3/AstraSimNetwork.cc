@@ -266,8 +266,10 @@ int main(int argc, char *argv[]) {
   if(user_param_prase(argc,argv,&user_param)){
     return 0;
   }
+  std::cout << "PostSimNetworkBackend "
+            << (PostSimFlowSimEnabled() ? "flowsim" : "ns3") << std::endl;
   #ifdef NS3_MTP
-  if (std::getenv("POSTSIM_NATIVE_SINGLE_LP") != nullptr) {
+  if (PostSimFlowSimEnabled() || std::getenv("POSTSIM_NATIVE_SINGLE_LP") != nullptr) {
     MtpInterface::Enable(1, 1);
   } else {
     MtpInterface::Enable(user_param.thread);

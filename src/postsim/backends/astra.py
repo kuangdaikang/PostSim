@@ -17,7 +17,7 @@ _NODE_EVENT = re.compile(r"^PostSimNode (start|complete) (\d+) (\d+) (\d+)\s*$")
 
 
 class NativeAstraBackend:
-    def __init__(self, repository: Path, output: Path, timeout_s: float = 20, configs=None,
+    def __init__(self, repository: Path, output: Path, timeout_s: float = 1800, configs=None,
                  ranks: int = 1, groups: dict[str, tuple[int, ...]] | None = None):
         if type(ranks) is not int or ranks < 1:
             raise ValueError("ranks must be a positive integer")
@@ -42,9 +42,14 @@ class NativeAstraBackend:
         self.output = output
         output.mkdir(parents=True, exist_ok=False)
         (output / "groups.json").write_text(json.dumps(self.groups, indent=2))
+        # CPU wall-clock watchdog, independent of modeled execution time.
+        # A large generation wave can spend over a minute in native execution
+        # before producing its next completion; match the training backend.
         self.timeout_s = timeout_s
         self._now_ns = 0
         self._iteration = 0
+        self._rank_iterations = {rank: -1 for rank in self.capabilities.ranks}
+        self._stream_groups = None
         self._process = None
         self._thread = None
         self._lines = queue.Queue()
@@ -173,9 +178,12 @@ class NativeAstraBackend:
         return prefix
 
     def _start(self, prefix: Path) -> None:
-        controllers = ",".join(str(rank) for rank in self.capabilities.ranks)
+        leaders = ([group[0] for group in self._stream_groups] if self._stream_groups else self.capabilities.ranks)
+        ends = [rank for rank in self.capabilities.ranks if rank not in leaders]
+        controllers = ",".join(map(str, leaders))
+        end_controllers = ",".join(map(str, ends)) if ends else "-1"
         self.launch_command = ["nice", "-n", "10", str(self.binary),
-                               f"--start-npu-ids={controllers}", "--end-npu-ids=-1",
+                               f"--start-npu-ids={controllers}", f"--end-npu-ids={end_controllers}",
                                f"--workload-configuration={prefix}",
                                f"--comm-group-configuration={self.output / 'groups.json'}",
                                f"--system-configuration={self.output / 'system.json'}",
@@ -197,6 +205,7 @@ class NativeAstraBackend:
 
         self._thread = threading.Thread(target=read, daemon=True)
         self._thread.start()
+        self._rank_iterations = {rank: 0 for rank in self.capabilities.ranks}
 
     def execute(self, plan: ExecutionPlan, *, on_operation=None) -> Completion:
         if self._closed:
@@ -270,6 +279,7 @@ class NativeAstraBackend:
             if not self._waiting or self._process.poll() is not None:
                 raise BackendFailure("Native backend is not waiting for a new graph")
             message = f"phase {prefix}" if len(self.capabilities.ranks) > 1 else str(prefix)
+            self._rank_iterations = {rank: iteration + 1 for rank, iteration in self._rank_iterations.items()}
             self._process.stdin.write(message + "\n")
             self._process.stdin.flush()
         self._waiting = False
@@ -308,7 +318,7 @@ class NativeAstraBackend:
                 report = tuple(int(x) for x in match.groups())
             if "Waiting" in line:
                 if (report is None or report[0] not in self.capabilities.ranks
-                        or report[1] != self._iteration or report[2] < start_ns):
+                        or report[1] != self._rank_iterations[report[0]] or report[2] < start_ns):
                     raise BackendFailure(f"Unexpected native completion report: {report}")
                 rank, _, end_ns = report
                 # The fork may re-report a finished rank at a later global
@@ -325,6 +335,77 @@ class NativeAstraBackend:
         self._iteration += 1
         self._waiting = True
         return Completion(command_id, start_ns, self.now_ns, tuple(sorted(reports.items())))
+
+    def execute_stream(self, command_id, bootstrap_prefix, on_ready, *, rank_groups):
+        """Drive native rank-ready IPC without joining independent instances.
+
+        The callback returns a graph prefix, native ``pass``/``done``, or None
+        once all rank workloads have completed. We leave the process at Waiting
+        so the next synchronous role can resume the same native clock.
+        """
+        if self._closed:
+            raise BackendFailure("Backend is closed")
+        groups = tuple(tuple(group) for group in rank_groups)
+        if tuple(rank for group in groups for rank in group) != self.capabilities.ranks:
+            raise Unsupported("Instance rank groups must partition the native rank order")
+        if self._stream_groups is not None and self._stream_groups != groups:
+            raise Unsupported("Native instance placement cannot change inside a session")
+        self._stream_groups = groups
+        start_ns = self.now_ns
+        if self._process is None:
+            self._start(bootstrap_prefix)
+        else:
+            if not self._waiting or self._process.poll() is not None:
+                raise BackendFailure("Native backend is not waiting for a new phase")
+            self._rank_iterations = {rank: iteration + 1 for rank, iteration in self._rank_iterations.items()}
+            self._process.stdin.write(f"phase {bootstrap_prefix}\n")
+            self._process.stdin.flush()
+        self._waiting = False
+        ready, completed = set(), {}
+        report = None
+        try:
+            while True:
+                try:
+                    line = self._lines.get(timeout=self.timeout_s)
+                except queue.Empty as exc:
+                    raise BackendFailure("Native rank-ready event timed out") from exc
+                if line is None:
+                    raise BackendFailure("Native backend exited during generation")
+                if _NODE_EVENT.match(line):
+                    raise Unsupported("Rank-ready vendor graphs cannot contain unnamed storage callbacks")
+                match = _REPORT.search(line)
+                if match:
+                    report = tuple(int(value) for value in match.groups())
+                if "Waiting" not in line:
+                    continue
+                if (report is None or report[0] not in self._rank_iterations
+                        or report[1] != self._rank_iterations[report[0]] or report[2] < self.now_ns):
+                    raise BackendFailure(f"Unexpected native rank-ready report: {report}")
+                rank, iteration, tick = report
+                self._now_ns = tick
+                ready.add(rank)
+                completed.setdefault((rank, iteration), tick)
+                response = on_ready(rank, iteration, tick)
+                if response is None:
+                    if ready != set(self.capabilities.ranks):
+                        raise BackendFailure("Generation cannot finish while native rank graphs are still running")
+                    self._waiting = True
+                    self._iteration += 1
+                    return Completion(command_id, start_ns, self.now_ns, tuple(
+                        (r, completed[r, self._rank_iterations[r]]) for r in self.capabilities.ranks))
+                if isinstance(response, Path):
+                    if not Path(f"{response}.{rank}.et").is_file():
+                        raise BackendFailure(f"Missing native rank graph: {response}.{rank}.et")
+                    ready.remove(rank)
+                    self._rank_iterations[rank] += 1
+                elif response not in ("pass", "pass -1", "done"):
+                    raise ValueError(f"Invalid rank-ready response: {response}")
+                self._process.stdin.write(str(response) + "\n")
+                self._process.stdin.flush()
+                report = None
+        except Exception:
+            self.close()
+            raise
 
     def close(self) -> None:
         if self._closed:

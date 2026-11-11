@@ -20,6 +20,13 @@ KB_TO_BYTE = 1024
 LOWER_TIER_CHUNK_TOKENS = 256
 
 
+def inference_head_layers(config, architecture):
+    head = architecture.get("shared", {}).get("head", [])
+    if config.get("postsim_task") == "classify":
+        return [name for name in head if name not in ("lm_head", "sampler")] + ["last_token_pool", "pool_cast", "score_head"]
+    return head
+
+
 class MemoryModel():
     """Per-instance memory accounting, over one block pool per tier.
 
@@ -30,7 +37,7 @@ class MemoryModel():
     an allocation that cannot be satisfied says so in the call that asks.
     """
 
-    def __init__(self, model, instance_id, node_id, num_npus, tp_size, npu_mem, cpu_mem, block_size, fp, enable_prefix_caching, enable_prefix_sharing, prefix_pool, prefix_storage, cxl_mem=0, ep_size=1, pp_size=1, kv_cache_dtype='auto', npu_memory_utilization=1.0, num_speculative_tokens=0):
+    def __init__(self, model, instance_id, node_id, num_npus, tp_size, npu_mem, cpu_mem, block_size, fp, enable_prefix_caching, enable_prefix_sharing, prefix_pool, prefix_storage, cxl_mem=0, ep_size=1, pp_size=1, kv_cache_dtype='auto', npu_memory_utilization=1.0, num_speculative_tokens=0, additional_weight_bytes=0, static_buffer_bytes=0):
         self.model = model
         self.node_id = node_id
         self.instance_id = instance_id
@@ -66,13 +73,15 @@ class MemoryModel():
         # Filled on first get_kv(); the layer walk is per model, not per call.
         self._kv_bytes_per_token_per_rank = None
 
-        self.weight = self.get_weight() # assume weight is loaded
-        if self.weight > self.npu_mem:
+        self.additional_weight_bytes = additional_weight_bytes
+        self.static_buffer_bytes = static_buffer_bytes
+        self.weight = self.get_weight() + additional_weight_bytes # assume weight is loaded
+        if self.weight + static_buffer_bytes > self.npu_mem:
             raise RuntimeError(f"[MemoryModel] [node={self.node_id},inst={self.instance_id}]: Model size {self.weight*self.num_npus//GB_TO_BYTE}GB exceeds total NPU memory {self.npu_mem*self.num_npus//GB_TO_BYTE}GB")
 
         # Non-KV bytes the instance holds outside the pools: model weights, plus
         # anything --enable-local-offloading or the PIM model loads explicitly.
-        self._npu_reserved = self.weight
+        self._npu_reserved = self.weight + static_buffer_bytes
         self._cpu_reserved = 0
 
         self._bytes_per_token = self.get_kv(1)              # per rank
@@ -84,7 +93,7 @@ class MemoryModel():
         # context, which the simulator cannot profile and does not model -- so
         # this capacity is an upper bound on vLLM's at the same utilization).
         requested = int(self.npu_mem * self.npu_memory_utilization)
-        kv_bytes = requested - self.weight
+        kv_bytes = requested - self.weight - static_buffer_bytes
         if kv_bytes < self._npu_bytes_per_block:
             raise RuntimeError(
                 f"[MemoryModel] [node={self.node_id},inst={self.instance_id}]: "
@@ -257,7 +266,7 @@ class MemoryModel():
 
         weight = sum(
             self._layer_weight(name)
-            for name in (shared.get("prologue") or []) + (shared.get("head") or [])
+            for name in (shared.get("prologue") or []) + inference_head_layers(self.config, arch)
         )
 
         # One built weight per distinct block shape, then the **heaviest**
@@ -314,6 +323,11 @@ class MemoryModel():
         _, weight, _ = calculate_sizes(
             self.model, name, 1, kv_len=1, parallel=parallel, fp=self.fp,
         )
+        if name == "moe" and self.ep_size == 1 and self.tp_size > 1:
+            # With EP disabled, every rank retains every expert but shards
+            # each FFN matrix by TP. The gate is always replicated.
+            gate = self.n_embd * _num_experts(self.config) * self.fp
+            weight = gate + (weight - gate) // self.tp_size
         return weight
 
     # -------------------- KV sizing math --------------------
@@ -897,6 +911,20 @@ def calculate_sizes(model, layer_name, length, kv_len=None, pim=False, parallel=
             local_vocab = vocab_size // p
         weight_size = local_vocab * n_embd * fp
         output_size = length * n_embd * fp
+
+    elif layer_name == "last_token_pool":
+        input_size = output_size = length * n_embd * fp
+        weight_size = 0
+
+    elif layer_name == "score_head":
+        input_size = length * n_embd * 4
+        weight_size = n_embd * 4  # Replicated FP32 scalar classifier, without bias.
+        output_size = length * 4  # Pooling returns FP32 scalar results.
+
+    elif layer_name == "pool_cast":
+        input_size = length * n_embd * fp
+        weight_size = 0
+        output_size = length * n_embd * 4
 
     elif layer_name in ["input_layernorm", "post_layernorm", "final_layernorm", "layernorm"]:
         input_size = length * n_embd * fp

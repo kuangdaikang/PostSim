@@ -292,7 +292,9 @@ void Workload::issue_comm(shared_ptr<Chakra::ETFeederNode> node) {
     hw_resource->occupy(node);
 
     vector<bool> involved_dim;
-    CommunicatorGroup* selected_group = comm_group;
+    // Unnamed vendor graphs use their physical topology dimension mask.
+    // Named PostSim operations opt into an explicit communicator below.
+    CommunicatorGroup* selected_group = nullptr;
     if (!node->pg_name().empty()) {
         auto found = comm_groups.find(node->pg_name());
         if (found == comm_groups.end()) {

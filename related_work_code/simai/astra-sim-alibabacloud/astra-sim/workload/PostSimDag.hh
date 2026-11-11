@@ -21,11 +21,12 @@ class PostSimDag : public Callable {
     std::string kind;
     Tick duration;
     uint64_t bytes;
-    int collective;
+    int group, sequence, collective;
     bool notify;
     std::vector<int> parents;
     std::vector<int> children;
     std::vector<int> transfer_path;
+    std::vector<std::vector<uint64_t>> peer_bytes;
     int remaining = 0;
     uint64_t notification = 0;
     bool transfer_started = false;
@@ -39,7 +40,12 @@ class PostSimDag : public Callable {
   bool copy_busy = false;
   bool communication_busy = false;
   bool finished = false;
-  int next_collective = 0;
+  struct Group {
+    int strategy;
+    std::vector<int> members;
+  };
+  std::map<int, Group> groups;
+  std::map<int, int> next_collective;
   size_t completed = 0;
   void issue_ready();
   void complete(int id);

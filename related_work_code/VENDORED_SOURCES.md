@@ -5,6 +5,7 @@ Source snapshots are managed by the PostSim repository, including initialized de
 | Path | Upstream | Baseline commit |
 |---|---|---|
 | `simai` | https://github.com/aliyun/SimAI.git | `a57d765c5478f319c5f5ab6fdc53f9cc7f461743` |
+| `simai/.../network_frontend/flowsim/` (compiled upstream flow core) | https://github.com/liecn/SimAI/tree/446d78dbc07d2a6f7e4ef96a250a13ca0c4c2042/astra-sim-alibabacloud/astra-sim/network_frontend/flowsim | `446d78dbc07d2a6f7e4ef96a250a13ca0c4c2042`; core source with clock/correctness adaptations; not a SimAI version replacement |
 | `simai/ns-3-alibabacloud` | https://github.com/aliyun/ns-3-alibabacloud | `3e0c7c1bfbbe9f77890ddcf5e5b9c79fc6dd7437` |
 | `simai/SimCCL` | https://github.com/aliyun/SimCCL | `fd7cd57d16f9bd42e3ccb70911c977e18ec294b9` |
 | `simai/aicb` | https://github.com/aliyun/aicb | `23eec3c48ca2d2d93dd888a4c7b22ab4421e782f` |
@@ -17,5 +18,22 @@ Source snapshots are managed by the PostSim repository, including initialized de
 | `llmservingsim/astra-sim/extern/helper/spdlog` | https://github.com/gabime/spdlog.git | `63f0875000bf90867aa7c76a831bd834cb7d4b5e` |
 | `llmservingsim/astra-sim/extern/memory_backend/analytical` | https://github.com/casys-kaist/astra-memory-analytical.git | `62313ef09abaf6a9764d13e2684ca61247def14b` |
 | `verl` | https://github.com/verl-project/verl.git | `1876b06d0a3e4e71e06230be10af14492ca8a75b` |
+| `megatron_bridge` | https://github.com/NVIDIA-NeMo/Megatron-Bridge | Python source from verl's official `megatron_bridge-0.5.2-py3-none-any.whl`, paired with Core `core_v0.18.0`; exact wheel source in [SOURCE.md](megatron_bridge/SOURCE.md) |
+| `ivideogpt` | https://github.com/thuml/iVideoGPT.git | `d601d5cac9e96c6aa0c17cb37ed6a7c7ca1fb210`; unchanged source for the single-GPU action-conditioned world-model cost collector; weights are not vendored |
 
 Nested `.git` and `.gitmodules` metadata was moved to the local workspace `.artifacts/source_git_metadata/20261022_postsim_vendor/`; it is not required to use these snapshots. These directories are not Git submodules. Uninitialized, unused optional submodules are not supplied.
+
+The unchanged iVideoGPT snapshot was added on 2026-11-06; its Git metadata is retained separately in `.artifacts/source_git_metadata/20261106_ivideogpt/`. Only its source and upstream small examples are included, not checkpoint weights or a new Python environment.
+
+## Independent comparison checkouts
+
+These local repositories are explicitly ignored by PostSim Git. ReaL and SimAI＋LLMServingSim supply the two selected baselines; RLinf is retained only for historical reference. They are not replacements for the adapted runtime vendors above. Updated on 2026-11-03. Evaluation permits existing operator data, synthesized inputs and configuration/interface adaptation while preserving each tool's existing estimation, scheduling, resource and workflow models. Inputs must follow their original scope; missing phases and new PostSim modeling mechanisms must not be added. Fresh predictions supersede the withdrawn adapter comparisons; shared cost data alone does not invalidate a comparison. See [evaluation results and scope](../../.artifacts/experiments/baselines/comparison.md).
+
+| Path | Upstream | Checkout commit | Purpose |
+|---|---|---|---|
+| `realhf` | https://github.com/openpsi-project/ReaLHF.git | `be75fce9931acb9298270fdda08fdca46b6ee8ba` | Apply [sync](realhf_sync_fix.patch), [parameter/residency](realhf_capacity_fix.patch), then [bandwidth](realhf_bandwidth_fix.patch) fixes; adapter supplies target effective FSDP2 layer costs and static storage, without a new scheduler |
+| `rlinf` | https://github.com/RLinf/RLinf.git | `39a89e3f68e2b56b771437cb0b659ac6d6c77f2e` | Historical `toolkits/auto_placement` worker-level estimator; excluded from current baselines |
+| `simai_baseline` | https://github.com/aliyun/SimAI.git | `a57d765c5478f319c5f5ab6fdc53f9cc7f461743` | Unmodified training half of independent-stage baseline |
+| `llmservingsim_baseline` | https://github.com/casys-kaist/LLMServingSim.git | `b09c7aaab4b072d73136641841cc2688616c49eb` | Unmodified serving half of independent-stage baseline |
+
+These checkouts retain their own Git metadata. Required SimAI and LLMServingSim dependencies were initialized at their recorded gitlink commits for the comparison builds. Formal predictions use original SimAI Analytical and original LLMServingSim/ASTRA/Chakra modeling code; input model/performance/system configuration files are adapted. The separate ns-3 diagnostic build has two compatibility guards, documented in [LOCAL_MODIFICATIONS](LOCAL_MODIFICATIONS.md), and contributes no formal predictions.

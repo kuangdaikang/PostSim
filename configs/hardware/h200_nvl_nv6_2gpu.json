@@ -1,0 +1,123 @@
+{
+  "name": "H200 NVL same-domain NV6 pair",
+  "gpu_count": 2,
+  "gpu": {
+    "name": "NVIDIA H200 NVL",
+    "memory_bandwidth_bytes_per_s": 4800000000000,
+    "compute_flops_per_s": {
+      "bf16_tensor": 835500000000000,
+      "fp32": 60000000000000
+    },
+    "source": "https://www.nvidia.com/en-us/data-center/h200/",
+    "notes": "GPU compute/HBM peak capabilities; memory_capacity_bytes is the existing observed usable device capacity.",
+    "memory_capacity_bytes": 150109880320,
+    "memory_latency_ns": 0,
+    "compute_capability": 9.0
+  },
+  "cpu": {
+    "memory_capacity_bytes": 1099511627776,
+    "memory_bandwidth_bytes_per_s": 64000000000,
+    "memory_latency_ns": 0
+  },
+  "interconnect": {
+    "simccl_preset": "H100",
+    "gpus_per_server": 2,
+    "nodes": [
+      {
+        "id": 0,
+        "kind": "gpu"
+      },
+      {
+        "id": 1,
+        "kind": "gpu"
+      }
+    ],
+    "links": [
+      {
+        "source": 0,
+        "target": 1,
+        "bandwidth_bytes_per_s": 90000000000.0,
+        "latency_ns": 25
+      }
+    ]
+  },
+  "simai": {
+    "network_backend": "flowsim",
+    "network": {
+      "ENABLE_QCN": 1,
+      "USE_DYNAMIC_PFC_THRESHOLD": 1,
+      "PACKET_PAYLOAD_SIZE": 9000,
+      "SIMULATOR_STOP_TIME": 40000000000000.0,
+      "CC_MODE": 1,
+      "ALPHA_RESUME_INTERVAL": 1,
+      "RATE_DECREASE_INTERVAL": 4,
+      "CLAMP_TARGET_RATE": 0,
+      "RP_TIMER": 900,
+      "EWMA_GAIN": 0.00390625,
+      "FAST_RECOVERY_TIMES": 1,
+      "RATE_AI": "50Mb/s",
+      "RATE_HAI": "100Mb/s",
+      "MIN_RATE": "100Mb/s",
+      "DCTCP_RATE_AI": "1000Mb/s",
+      "ERROR_RATE_PER_LINK": 0.0,
+      "L2_CHUNK_SIZE": 4000,
+      "L2_ACK_INTERVAL": 1,
+      "L2_BACK_TO_ZERO": 0,
+      "HAS_WIN": 1,
+      "GLOBAL_T": 0,
+      "VAR_WIN": 1,
+      "FAST_REACT": 1,
+      "U_TARGET": 0.95,
+      "MI_THRESH": 0,
+      "INT_MULTI": 1,
+      "MULTI_RATE": 0,
+      "SAMPLE_FEEDBACK": 0,
+      "PINT_LOG_BASE": 1.05,
+      "PINT_PROB": 1.0,
+      "RATE_BOUND": 1,
+      "ACK_HIGH_PRIO": 0,
+      "LINK_DOWN": "0 0 0",
+      "ENABLE_TRACE": 0,
+      "KMAX_MAP": "6 25000000000 400 50000000000 800 100000000000 1600 200000000000 1200 400000000000 3200 1600000000000 2400",
+      "KMIN_MAP": "6 25000000000 100 50000000000 200 100000000000 400 200000000000 300 400000000000 800 1600000000000 600",
+      "PMAX_MAP": "6 25000000000 0.2 50000000000 0.2 100000000000 0.2 200000000000 0.8 400000000000 0.2 1600000000000 0.2",
+      "BUFFER_SIZE": 32,
+      "MON_START": 0,
+      "MON_END": 20000,
+      "QP_MON_INTERVAL": 100,
+      "QLEN_MON_INTERVAL": 10000,
+      "BW_MON_INTERVAL": 10000
+    },
+    "environment": {}
+  },
+  "transfer_resources": {
+    "pcie_gpu5": {
+      "bandwidth_bytes_per_s": 54898136962.64958,
+      "latency_ns": 0
+    },
+    "pcie_gpu7": {
+      "bandwidth_bytes_per_s": 54898136962.64958,
+      "latency_ns": 0
+    }
+  },
+  "transfer_paths": {
+    "0": [
+      "pcie_gpu5"
+    ],
+    "1": [
+      "pcie_gpu7"
+    ]
+  },
+  "limitations": [
+    "H100 is the explicitly selected native SimCCL Hopper communication-policy alias; GPU compute, memory capacity and physical link bandwidth remain H200 inputs.",
+    "H2D bandwidth is the median achieved throughput of the 16/64/256/512 MiB pure pinned-copy observations from GPU3/NUMA0; it is a local large-copy approximation for historical GPU5/7/NUMA2, not a direct measurement of those endpoints.",
+    "The independent GPU5 and GPU7 PCIe5 x16 paths are preserved; a shared CPU/NUMA bandwidth limit under simultaneous copies has not been measured and is omitted.",
+    "Host transfer latency_ns=0 explicitly omits unidentifiable copy-start service. Tiny-copy host-submission gaps are not fitted as link propagation or launch cost.",
+    "Training uses a same-domain H200 NV6 pair with user-selected 90 GB/s effective bandwidth and the 25 ns upstream propagation approximation."
+  ],
+  "notes": [
+    "interconnect and transfer resources use B/s and ns. Serving communication is loaded natively from LLMServingSim profiler/perf/<gpu.name>/hardware.yaml defaults.",
+    "Empty simai.environment retains the pinned native algorithm/protocol defaults, shared as reference-model coefficients across targets; ambient AS_*/SIMAI_*/NCCL_* overrides are not inherited.",
+    "Communication measurement provenance remains in profiles/communication/h200_nvl/nv6_tp2_collectives.json; it is not loaded for runtime parameters."
+  ]
+}

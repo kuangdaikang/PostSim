@@ -55,6 +55,7 @@ class NcclFlowModel : public Algorithm {
   bool processed;   
   bool send_back;
   bool NPU_to_MA;
+  bool explicit_receives;
 
   std::map<int, int> indegree_mapping; 
   std::map<int, int> inprocessing_indegree; 

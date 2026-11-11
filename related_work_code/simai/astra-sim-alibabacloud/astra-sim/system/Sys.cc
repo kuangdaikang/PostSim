@@ -35,6 +35,7 @@ LICENSE file in the root directory of this source tree.
 #include <numeric>
 
 MockNccl::MockNcclGroup* GlobalGroup = nullptr;
+std::map<int, MockNccl::MockNcclGroup*> PostSimGroups;
 
 namespace AstraSim {
 std::atomic<bool> Sys::g_sys_inCriticalSection(false);
@@ -76,6 +77,8 @@ Sys::~Sys() {
     delete lt.second;
   }
   logical_topologies.clear();
+  for (auto& item : postsim_topologies) delete item.second;
+  for (auto& item : postsim_comms) delete item.second;
   for (auto ci : all_reduce_implementation_per_dimension) {
     delete ci;
   }
@@ -1024,6 +1027,53 @@ uint64_t Sys::determine_chunk_size(uint64_t size, ComType type) {
   uint64_t chunk_size = size / preferred_dataset_splits;
   return chunk_size;
 }
+DataSet* Sys::generate_postsim_collective(int group, MockNccl::GroupType strategy,
+    const std::vector<int>& members, ComType kind, uint64_t bytes, int collective,
+    const std::vector<std::vector<uint64_t>>& peer_bytes) {
+  if (!postsim_comms.count(group)) {
+    if (!PostSimGroups.count(group))
+      PostSimGroups[group] = new MockNccl::MockNcclGroup(
+          group, strategy, members, ngpus_per_node, NVSwitchs, gpu_type);
+    postsim_comms[group] = new MockNccl::MockNcclComm(id, strategy, PostSimGroups.at(group));
+    int local_rank = std::find(members.begin(), members.end(), id) - members.begin();
+    postsim_topologies[group] = new GeneralComplexTopology(local_rank,
+        {static_cast<int>(members.size())}, {all_reduce_implementation_per_dimension.front()});
+  }
+  active_postsim_comm = postsim_comms.at(group);
+  if (!peer_bytes.empty()) {
+    auto& matrices = active_postsim_comm->GlobalGroup->postsim_peer_bytes;
+    auto entry = matrices.emplace(collective, peer_bytes);
+    if (!entry.second && entry.first->second != peer_bytes)
+      sys_panic("PostSim AllToAll ranks disagree on peer bytes");
+    // Every participant must reuse the same native flow cache and flow IDs.
+    // The node itself still reports its actual input row; this size is only
+    // the common native collective/algorithm key.
+    bytes = 0;
+    for (const auto& row : peer_bytes) {
+      uint64_t total = 0;
+      for (uint64_t value : row) total += value;
+      bytes = std::max(bytes, total);
+    }
+    if (preferred_dataset_splits != 1)
+      sys_panic("PostSim peer-byte collectives require one native dataset stream");
+  }
+  CollectiveImplementation* implementation;
+  if (kind == ComType::All_Gather) {
+    bytes *= members.size();  // DAG payload is local input; SimCCL expects gathered bytes.
+    implementation = all_gather_implementation_per_dimension.front();
+  } else if (kind == ComType::Reduce_Scatter) {
+    implementation = reduce_scatter_implementation_per_dimension.front();
+  } else if (kind == ComType::All_to_All) {
+    implementation = all_to_all_implementation_per_dimension.front();
+  } else implementation = all_reduce_implementation_per_dimension.front();
+  if (implementation->type != CollectiveImplementationType::NcclFlowModel)
+    sys_panic("PostSim explicit groups require the native SimCCL flow model");
+  DataSet* result = generate_collective(bytes, collective, postsim_topologies.at(group),
+      {implementation}, {true}, kind, SchedulingPolicy::None);
+  active_postsim_comm = nullptr;
+  return result;
+}
+
 DataSet* Sys::generate_all_reduce(
     uint64_t size,
     std::vector<bool> involved_dimensions,
@@ -1169,25 +1219,24 @@ CollectivePhase Sys::generate_collective_phase(
                     boost_mode));
                     return vn;
           } else if(collective_implementation->type == CollectiveImplementationType::NcclFlowModel) {
-              ParallelStrategy  comm_ps;
-              if (workload->postsim_dag != nullptr) {
-                comm_ps = DP;  // Explicit FSDP2 world communicator; legacy groups stay unchanged.
+              MockNccl::MockNcclComm* comm = active_postsim_comm;
+              if (workload->postsim_dag == nullptr) {
+                ParallelStrategy comm_ps;
+                if (workload->current_state == Workload::LoopState::Forward_Pass)
+                  comm_ps = static_cast<ParallelStrategy>(workload->layers[workload->index]->fwd_pass_group_type);
+                else if (workload->current_state == Workload::LoopState::Input_Gradient)
+                  comm_ps = static_cast<ParallelStrategy>(workload->layers[workload->index]->input_grad_group_type);
+                else
+                  comm_ps = static_cast<ParallelStrategy>(workload->layers[workload->index]->weight_grad_group_type);
+                comm = mock_nccl_comms.at(comm_ps);
               }
-              else if (workload->current_state == Workload::LoopState::Forward_Pass){
-                comm_ps = static_cast<ParallelStrategy> (workload->layers[workload->index]->fwd_pass_group_type);
-              }
-              else if(workload->current_state == Workload::LoopState::Input_Gradient){
-                comm_ps = static_cast<ParallelStrategy> (workload->layers[workload->index]->input_grad_group_type);
-              }
-              else if(workload->current_state == Workload::LoopState::Weight_Gradient){
-                comm_ps = static_cast<ParallelStrategy> (workload->layers[workload->index]->weight_grad_group_type);
-              }
+              if (comm == nullptr) sys_panic("Missing explicit collective communicator");
               MockNccl::ncclInfo *nccl_info;
               std::shared_ptr<void> ptr_FlowModels;
               {
                 Sys::sysCriticalSection cs;
-                nccl_info = get_nccl_Info(comm_ps,data_size,collective_type);
-                ptr_FlowModels = generate_flow_model(comm_ps, data_size, collective_type); 
+                nccl_info = comm->get_algo_proto_info(data_size,collective_type);
+                ptr_FlowModels = comm->get_flow_model(data_size, collective_type, layer_num, MockNccl::State::Forward_Pass);
                 cs.ExitSection();
               }
               
@@ -1196,7 +1245,7 @@ CollectivePhase Sys::generate_collective_phase(
                 std::map<int,std::map<int,std::vector<int>>> channels;
                 {
                   Sys::sysCriticalSection cs;
-                  channels = mock_nccl_comms[comm_ps]->get_rings();
+                  channels = comm->get_rings();
                   cs.ExitSection();
                 }
                 NcclLog->writeLog(NcclLogLevel::DEBUG,"rank %d generate FlowModels",id);
@@ -1247,7 +1296,7 @@ CollectivePhase Sys::generate_collective_phase(
                 {
                   Sys::sysCriticalSection cs;
                   TreeFlowModels = std::static_pointer_cast<MockNccl::FlowModels>(ptr_FlowModels);
-                  treechannels = mock_nccl_comms[comm_ps]->get_treechannels();
+                  treechannels = comm->get_treechannels();
                   cs.ExitSection();
                 }
                 CollectivePhase vn(
@@ -1274,7 +1323,7 @@ CollectivePhase Sys::generate_collective_phase(
                 MockNccl::TreeChannels treechannels;
                 {
                   Sys::sysCriticalSection cs;
-                  treechannels = mock_nccl_comms[comm_ps]->get_treechannels();
+                  treechannels = comm->get_treechannels();
                   cs.ExitSection();
                 }
                 NcclLog->writeLog(NcclLogLevel::DEBUG,"rank %d generate FlowModels",id);
@@ -1325,7 +1374,7 @@ CollectivePhase Sys::generate_collective_phase(
                 std::map<int,std::map<int,std::vector<int>>> pat_channels;
                 {
                   Sys::sysCriticalSection cs;
-                  pat_channels = mock_nccl_comms[comm_ps]->get_rings();
+                  pat_channels = comm->get_rings();
                   cs.ExitSection();
                 }
                 CollectivePhase vn(
@@ -1388,6 +1437,7 @@ std::map<std::pair<int,int>, MockNccl::SingleFlow> Sys::generate_nvl_test_flow_m
 }
 
 bool Sys::mock_nccl_grobal_group_init(){
+  if (workload->postsim_dag != nullptr) return true;
   if (GlobalGroup != nullptr)
     return true;
   else {
@@ -1405,6 +1455,7 @@ bool Sys::mock_nccl_grobal_group_init(){
 }
 
 bool Sys::mock_nccl_comms_init(){
+    if (workload->postsim_dag != nullptr) return true;
     int TP_size = workload->model_parallel_npu_group == 0
        ? total_nodes
        : workload->model_parallel_npu_group;

@@ -1,0 +1,49 @@
+diff --git a/realhf/search_engine/param_realloc.py b/realhf/search_engine/param_realloc.py
+index 352c7a1..591998e 100755
+--- a/realhf/search_engine/param_realloc.py
++++ b/realhf/search_engine/param_realloc.py
+@@ -17,15 +17,15 @@ from realhf.base.topology import decompose_to_three_factors
+ 
+ 
+ def bcast_cost(
+-    param_size: float, bw: float, src: int, dsts: List[int], n_nodes_per_gpu=8
++    param_size: float, bw: float, src: int, dsts: List[int], n_nodes_per_gpu=8,
++    *, local_bandwidth_bytes_per_s: float = 1800 * 1024**3 / 8,
+ ):
+     src_node = src // n_nodes_per_gpu
+     dst_nodes = [dst // n_nodes_per_gpu for dst in dsts]
+     if src_node == dst_nodes[0] and all(
+         dst_node == dst_nodes[0] for dst_node in dst_nodes
+     ):
+-        return param_size * 2 * 8 / (1800 * 1024**3)
+-        # return 0.0
++        return param_size * 2 / local_bandwidth_bytes_per_s
+     else:
+         # param size is in float16, bw is in Gbps
+         return param_size * 2 * 8 / (bw * 1024**3) * len(set(dst_nodes))
+@@ -40,6 +40,7 @@ def compute_cost(
+     model_config: ReaLModelConfig,
+     bw: float,  # Gbps
+     set_interval_cost: float,
++    *, local_bandwidth_bytes_per_s: float = 1800 * 1024**3 / 8,
+ ) -> int:
+     from realhf.impl.model.comm.param_realloc import (
+         ParamReallocInfo,
+@@ -93,13 +94,15 @@ def compute_cost(
+         for step in comm_plan:
+             if isinstance(step, ReparallelizeReceiverStep) and step.rank == _rank:
+                 if step.rank != step.src:
+-                    cost += bcast_cost(step.param_size, bw, step.src, step.dst_ranks)
++                    cost += bcast_cost(step.param_size, bw, step.src, step.dst_ranks,
++                                       local_bandwidth_bytes_per_s=local_bandwidth_bytes_per_s)
+                     comm_volume += step.param_size
+                     bcast_cnt += 1
+                 cost += set_interval_cost
+             if isinstance(step, ReparallelizeSenderStep) and step.rank == _rank:
+                 if step.group is not None:
+-                    cost += bcast_cost(step.param_size, bw, step.rank, step.dst_ranks)
++                    cost += bcast_cost(step.param_size, bw, step.rank, step.dst_ranks,
++                                       local_bandwidth_bytes_per_s=local_bandwidth_bytes_per_s)
+                     bcast_cnt += 1
+         max_cost = max(max_cost, cost)
+         max_comm_volume = max(max_comm_volume, comm_volume)

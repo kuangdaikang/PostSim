@@ -6,6 +6,7 @@ LICENSE file in the root directory of this source tree.
 #pragma once
 
 #include "common/CommonNetworkApi.hh"
+#include "congestion_unaware/PhysicalNetwork.hh"
 #include <astra-network-analytical/common/Type.h>
 #include <astra-network-analytical/congestion_unaware/Topology.h>
 #include <vector>
@@ -32,6 +33,8 @@ class CongestionUnawareNetworkApi final : public CommonNetworkApi {
     static void set_topology(std::shared_ptr<Topology> topology_ptr) noexcept;
     static void set_collective_topology(ComType collective,
                                        std::shared_ptr<Topology> topology_ptr);
+    static void set_physical_network(std::shared_ptr<PhysicalNetwork> network);
+    double get_BW_at_dimension(int dim) override;
 
     /**
      * Constructor.
@@ -56,6 +59,7 @@ class CongestionUnawareNetworkApi final : public CommonNetworkApi {
     /// topology
     static std::shared_ptr<Topology> topology;
     static std::map<ComType, std::shared_ptr<Topology>> collective_topologies;
+    static std::shared_ptr<PhysicalNetwork> physical_network;
 };
 
 }  // namespace AstraSimAnalyticalCongestionUnaware

@@ -7,20 +7,27 @@ if TYPE_CHECKING:
 
 
 @dataclass(frozen=True)
+class MediaInput:
+    media_id: str
+    kind: str
+    grid_thw: tuple[int, int, int]
+    token_spans: tuple[tuple[int, int], ...]  # prompt offset, visual-token count
+
+
+@dataclass(frozen=True)
 class Request:
     sample_id: str
     group_id: str
     round_id: int
     prompt_tokens: int
     version: int
-    attempt: int = 0
+    media: tuple[MediaInput, ...] = ()
 
 
 @dataclass(frozen=True)
 class OutcomePlan:
     request: Request
     output_tokens: int
-    reward: float
     provenance: str
 
 
@@ -29,12 +36,6 @@ class GeneratedSample:
     request: Request
     output_tokens: int
     provenance: str
-
-
-@dataclass(frozen=True)
-class ScoredSample:
-    generated: GeneratedSample
-    reward: float
 
 
 @dataclass(frozen=True)
@@ -53,6 +54,7 @@ class Command:
     input_version: int
     output_version: int | None = None
     steps: tuple[UpdateStep, ...] = ()
+    component: str = "actor"
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,7 @@ class Operation:
     state: NodeState | None = None
     optimizer_step: int | None = None  # local rank's completion of an outer command step
     transfer_path: tuple[str, ...] = ()  # physical resources shared by CPU/device copies
+    peer_bytes: tuple[tuple[int, ...], ...] = ()  # AllToAll input matrix in communication-group rank order
 
 
 @dataclass(frozen=True)

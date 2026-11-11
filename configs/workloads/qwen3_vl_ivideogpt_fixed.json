@@ -1,0 +1,294 @@
+{
+  "rounds": [
+    {
+      "samples": [
+        {
+          "sample_id": "g0s0",
+          "group_id": "g0",
+          "prompt_tokens": 32,
+          "output_tokens": 8,
+          "media": [
+            {
+              "media_id": "m0",
+              "kind": "image",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "sample_id": "g0s1",
+          "group_id": "g0",
+          "prompt_tokens": 32,
+          "output_tokens": 12,
+          "media": [
+            {
+              "media_id": "m0",
+              "kind": "image",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "sample_id": "g1s0",
+          "group_id": "g1",
+          "prompt_tokens": 32,
+          "output_tokens": 8,
+          "media": [
+            {
+              "media_id": "m1",
+              "kind": "video",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "sample_id": "g1s1",
+          "group_id": "g1",
+          "prompt_tokens": 32,
+          "output_tokens": 12,
+          "media": [
+            {
+              "media_id": "m1",
+              "kind": "video",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "g0s0",
+              "g0s1",
+              "g1s0",
+              "g1s1"
+            ]
+          ]
+        ]
+      },
+      "planning": [
+        {
+          "sample_ids": [
+            "g0s0",
+            "g0s1"
+          ],
+          "world_calls": [
+            {
+              "replica": 0,
+              "action_sample_ids": [
+                "g0s0",
+                "g0s1"
+              ],
+              "predicted_frames": 2,
+              "consumers": [
+                {
+                  "request_index": 0,
+                  "sample_id": "g1s0",
+                  "media_id": "m1"
+                },
+                {
+                  "request_index": 1,
+                  "sample_id": "g1s1",
+                  "media_id": "m1"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "sample_ids": [
+            "g1s0",
+            "g1s1"
+          ],
+          "world_calls": []
+        }
+      ]
+    },
+    {
+      "samples": [
+        {
+          "sample_id": "g0s0",
+          "group_id": "g0",
+          "prompt_tokens": 32,
+          "output_tokens": 8,
+          "media": [
+            {
+              "media_id": "m0",
+              "kind": "image",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "sample_id": "g0s1",
+          "group_id": "g0",
+          "prompt_tokens": 32,
+          "output_tokens": 12,
+          "media": [
+            {
+              "media_id": "m0",
+              "kind": "image",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "sample_id": "g1s0",
+          "group_id": "g1",
+          "prompt_tokens": 32,
+          "output_tokens": 8,
+          "media": [
+            {
+              "media_id": "m1",
+              "kind": "video",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        },
+        {
+          "sample_id": "g1s1",
+          "group_id": "g1",
+          "prompt_tokens": 32,
+          "output_tokens": 12,
+          "media": [
+            {
+              "media_id": "m1",
+              "kind": "video",
+              "grid_thw": [
+                1,
+                8,
+                8
+              ],
+              "token_spans": [
+                [
+                  4,
+                  16
+                ]
+              ]
+            }
+          ]
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "g0s0",
+              "g0s1",
+              "g1s0",
+              "g1s1"
+            ]
+          ]
+        ]
+      },
+      "planning": [
+        {
+          "sample_ids": [
+            "g0s0",
+            "g0s1"
+          ],
+          "world_calls": [
+            {
+              "replica": 0,
+              "action_sample_ids": [
+                "g0s0",
+                "g0s1"
+              ],
+              "predicted_frames": 2,
+              "consumers": [
+                {
+                  "request_index": 0,
+                  "sample_id": "g1s0",
+                  "media_id": "m1"
+                },
+                {
+                  "request_index": 1,
+                  "sample_id": "g1s1",
+                  "media_id": "m1"
+                }
+              ]
+            }
+          ]
+        },
+        {
+          "sample_ids": [
+            "g1s0",
+            "g1s1"
+          ],
+          "world_calls": []
+        }
+      ]
+    }
+  ]
+}

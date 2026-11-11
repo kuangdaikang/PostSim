@@ -329,6 +329,10 @@ class FSDPEngine(BaseEngine):
                 fused_kernels_backend=fused_kernels_backend,
             )
 
+            if self.engine_config.freeze_vision_tower:
+                from .utils import freeze_vision_tower
+                freeze_vision_tower(module)
+
             # some parameters may not in torch_dtype
             module.to(torch_dtype)
 

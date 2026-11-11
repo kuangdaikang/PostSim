@@ -70,7 +70,8 @@ except ImportError:
             for index, model_chunk in enumerate(model_list):
                 if not model_post_process[index]:
                     continue
-                model_chunk.output_layer = LinearForLastLayer(
+                language_model = getattr(model_chunk, "language_model", model_chunk)
+                language_model.output_layer = LinearForLastLayer(
                     input_size=hidden_size,
                     output_size=1,
                     sequence_parallel=sequence_parallel,

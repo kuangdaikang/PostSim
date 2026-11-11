@@ -241,16 +241,15 @@ void RdmaHw::Setup(QpCompleteCallback cb,SendCompleteCallback send_cb){
 }
 uint32_t ip_to_node_id(Ipv4Address ip) { return (ip.Get() >> 8) & 0xffff; }
 uint32_t RdmaHw::GetNicIdxOfQp(Ptr<RdmaQueuePair> qp){
-	uint32_t src = qp->m_src;
-	uint32_t dst = qp->m_dest;
-	if(src / m_gpus_per_server == dst / m_gpus_per_server || m_rtTable_nxthop_nvswitch.count(qp->dip.Get()) != 0){ // src and dst are in the same server, communicate through nvswitch
+	// Same-server GPUs may have direct links instead of an NVSwitch.
+	if(m_rtTable_nxthop_nvswitch.count(qp->dip.Get()) != 0){
 		auto &v = m_rtTable_nxthop_nvswitch[qp->dip.Get()];
 		if (v.size() > 0){
 			return v[qp->GetHash() % v.size()];
 		}else{
 			NS_ASSERT_MSG(false, "We assume at least one NIC is alive");
 		}
-	}else{ // src and dst don't in the same server, communicate through swicth
+	}else{ // Use the installed direct or network-switch route.
 		auto &v = m_rtTable[qp->dip.Get()];
 		if (v.size() > 0){
 			return v[qp->GetHash() % v.size()];

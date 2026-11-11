@@ -2,7 +2,6 @@
 
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
-import random
 
 from .batch import assemble_scheduler_output
 from .dummy_cache import initialize_dummy_cache
@@ -115,6 +114,7 @@ def prepare_history(runner, shot):
     No prefix forward is executed. Assigned KV pages are reinitialized for
     each context; token IDs, pages and prefill/decode roles remain explicit.
     """
+    import numpy as np
     import torch
 
     template, request_ids = assemble_scheduler_output(shot, runner)
@@ -128,10 +128,10 @@ def prepare_history(runner, shot):
         raise ValueError("Invalid prefill request count")
     decodes = {f"r{i}": (q, h) for i, (q, h) in enumerate(shot.requests)
                if i >= shot.n_prefill and h > 0}
-    rng = random.Random(HISTORY_SEED)
+    rng = np.random.default_rng(HISTORY_SEED)
     requests = []
     for request, (queries, history) in zip(template.scheduled_new_reqs, shot.requests):
-        tokens = [rng.randrange(vocab) for _ in range(history)] + [min(1, vocab - 1)] * queries
+        tokens = rng.integers(vocab, size=history).tolist() + [min(1, vocab - 1)] * queries
         requests.append(replace(request, prompt_token_ids=tokens,
                                 prefill_token_ids=tokens))
 
@@ -151,14 +151,25 @@ def prepare_history(runner, shot):
         initialize_dummy_cache(runner, template)
 
     def fresh_batch():
-        batch, _ = assemble_scheduler_output(shot, runner)
+        batch = empty()
+        batch.num_scheduled_tokens = dict(template.num_scheduled_tokens)
+        batch.total_num_scheduled_tokens = template.total_num_scheduled_tokens
         # Reused IDs are fresh requests, not streaming extensions of the
-        # preceding forward. Copy token lists because vLLM owns request state.
+        # preceding forward. vLLM owns each forward's mutable request state.
         batch.finished_req_ids = request_ids.copy()
-        batch.scheduled_new_reqs = [replace(new,
-            prompt_token_ids=list(old.prompt_token_ids),
-            prefill_token_ids=list(old.prefill_token_ids))
-            for new, old in zip(batch.scheduled_new_reqs, requests)]
-        return PreparedQuery(batch, decodes)
+        batch.scheduled_new_reqs = [replace(request,
+            prompt_token_ids=list(request.prompt_token_ids),
+            prefill_token_ids=list(request.prefill_token_ids),
+            block_ids=tuple(list(ids) for ids in request.block_ids),
+            mm_features=list(request.mm_features),
+            sampling_params=request.sampling_params.clone())
+            for request in requests]
+        query = PreparedQuery(batch, decodes)
+        if hasattr(runner, "req_states"):
+            # V2 changes only this payload; prepare it before tracing the
+            # forward, rather than recording request-copy bookkeeping.
+            with _query_request_state(runner, query) as scheduled:
+                return scheduled
+        return query
 
     return fresh_batch

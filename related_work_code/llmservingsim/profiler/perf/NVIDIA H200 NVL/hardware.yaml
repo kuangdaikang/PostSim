@@ -1,0 +1,48 @@
+hardware: NVIDIA H200 NVL
+written_by: PostSim migration of existing communication parameters
+note: >-
+  Effective vLLM 0.24 BF16 TP2 communication on one H200 NVL NV6 pair.
+  Values are migrated without new measurements or refitting. AllReduce uses
+  the observed vLLM custom collective; AllGather uses the observed NCCL path.
+  The operation latencies were rebased to a 1300 ns endpoint delay.
+  These are effective model coefficients, not physical peak bandwidth or
+  cross-hardware/rank accuracy claims. The evidence remains in PostSim's
+  profiles/communication/h200_nvl/nv6_tp2_collectives.json.
+
+defaults:
+  # Common fallback: user-selected effective 90 GB/s, expressed in GiB/s.
+  link_bw:
+    value: 83.81903171539307
+    source: assumed
+    unit: GiB/s
+  link_latency:
+    value: 25
+    source: assumed
+    unit: ns
+    note: Upstream propagation approximation, not measured propagation.
+  endpoint_delay_ns:
+    value: 1300
+    source: assumed
+    unit: ns
+  collective_scope:
+    ranks: 2
+    endpoint_delay_ns: 1300
+  collective_links:
+    all_reduce:
+      link_bw:
+        value: 108.344965
+        source: measured
+        unit: GiB/s
+      link_latency:
+        value: 338
+        source: measured
+        unit: ns
+    all_gather:
+      link_bw:
+        value: 42.318491
+        source: measured
+        unit: GiB/s
+      link_latency:
+        value: 5368
+        source: measured
+        unit: ns

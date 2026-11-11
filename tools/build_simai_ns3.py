@@ -29,6 +29,8 @@ def main():
     frontend = astra / "network_frontend/ns3"
     for path in (frontend / "AstraSimNetwork.cc", *frontend.glob("*.h")):
         (stage / "scratch" / path.name).symlink_to(path)
+    with (stage / "scratch/CMakeLists.txt").open("a") as stream:
+        stream.write('\ninclude("${CMAKE_CURRENT_SOURCE_DIR}/../src/applications/astra-sim/network_frontend/ns3/PostSimFlowSim.cmake")\n')
     cmake = output / "cmake"
     configure = ["cmake", "-S", str(stage), "-B", str(cmake), "-DCMAKE_BUILD_TYPE=default",
                  "-DNS3_MTP=ON", "-DNS3_ASSERT=ON", "-DNS3_LOG=ON", "-DNS3_WARNINGS_AS_ERRORS=OFF",

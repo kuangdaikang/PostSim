@@ -27,19 +27,29 @@ htmlcov/
 
 # Historical research evidence/design stays local, not runtime inputs.
 /validation/
-/跨硬件与跨模型迁移改造方案.md
-/tools/audit_sources.py
 
 # Keep profiles/**/*.json, profiles/**/*.csv and topology files versioned.
-
+/profiles/
 # Vendor only the backends and workload source actually called by PostSim.
 /related_work_code/*
 !/related_work_code/README.md
+!/related_work_code/BASELINE_PROTOCOL.md
 !/related_work_code/LOCAL_MODIFICATIONS.md
 !/related_work_code/VENDORED_SOURCES.md
+!/related_work_code/realhf_sync_fix.patch
+!/related_work_code/realhf_capacity_fix.patch
+!/related_work_code/realhf_bandwidth_fix.patch
 !/related_work_code/simai/
 !/related_work_code/llmservingsim/
 !/related_work_code/verl/
+!/related_work_code/ivideogpt/
+!/related_work_code/megatron_bridge/
+
+# Independent baseline checkouts are local comparison inputs, not runtime vendors.
+/related_work_code/realhf/
+/related_work_code/rlinf/
+/related_work_code/simai_baseline/
+/related_work_code/llmservingsim_baseline/
 
 # Native outputs stay local; build scripts and initialized dependency sources stay versioned.
 /related_work_code/**/CMakeFiles/

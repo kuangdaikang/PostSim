@@ -1,19 +1,12 @@
 """Preparation must gate its consumers, not an entire role or GPU timeline."""
 from copy import deepcopy
-from dataclasses import replace
-from pathlib import Path
-import tempfile
 import unittest
 
-from postsim.backends.simai import SimAISimulation
-from postsim.backends.simai_dag import SimAIDagBackend
-from postsim.contracts import Command, ExecutionPlan, GeneratedSample, NodeState, Request, UpdateStep
-from postsim.grpo import CPU_VMM_PRESETS_NS
-from postsim.preparation import add_fsdp_preparation
-from postsim.training import FSDP2OperatorWorkload, FSDP2TrainingModel, TrainingTask
-from test_policy import add_forwards
-from test_simai_simulation import BINARY, inputs
-from test_training import small_source
+from postsim.contracts import Command, GeneratedSample, Request, UpdateStep
+from fixtures import CONTROL_PRESETS_NS
+from postsim.policy import FSDP2ForwardModel
+from postsim.training import FSDP2OperatorWorkload, FSDP2TrainingModel
+from fixtures import add_forwards, small_source
 
 
 def ancestors(operations, identifier):
@@ -34,7 +27,8 @@ class PreparationTests(unittest.TestCase):
         source["steps"].append(second)
         work = FSDP2OperatorWorkload(source)
         costs = {t.cost_key: 100 for i in range(2) for t in work.tasks(i) if t.kind == "compute"}
-        model = FSDP2TrainingModel(work, costs, "synthetic", preparation_delays_ns=CPU_VMM_PRESETS_NS["preparation"])
+        model = FSDP2TrainingModel(work, costs, "synthetic", preparation_delays_ns=CONTROL_PRESETS_NS["preparation"],
+                                   role_io_delays_ns=CONTROL_PRESETS_NS["role_io"])
         samples = {sample: GeneratedSample(Request(sample, "g", 0, 4, 0), batch["tokens"] - 4, "synthetic")
                    for rank in source["steps"][0]["ranks"] for batch in rank["micro_batches"]
                    for sample in batch["sample_ids"]}
@@ -46,7 +40,7 @@ class PreparationTests(unittest.TestCase):
         self.assertEqual(sum(name.endswith("/optimizer_state_prepare") for name in operations), 2)
         self.assertEqual(sum(name.endswith("/optimizer_workspace_prepare") for name in operations), 4)
         for rank in range(2):
-            prefix = f"round0/epoch0/minibatch0/r{rank}/"
+            prefix = f"actor/round0/epoch0/minibatch0/r{rank}/"
             pack = prefix + "micro0/layer0/backward/pack"
             prep = pack + "/gradient_pack_prepare"
             self.assertIn(prep, operations[pack].depends_on)
@@ -55,74 +49,73 @@ class PreparationTests(unittest.TestCase):
             self.assertNotIn(gradient, ancestors(operations, prep))
             # It still follows the CPU reaching this microbatch's forward/backward.
             self.assertIn(prefix + "micro0/layer0/forward/attention/position_ready", ancestors(operations, prep))
+            result = prefix + "micro0/loss/result_ready"
+            self.assertEqual(operations[result].duration_ns, 0)
+            self.assertIn(prefix + "micro0/loss", operations[result].depends_on)
+            self.assertIn(result, ancestors(operations, prep))
+            self.assertIn(result, ancestors(operations, prefix + "micro0/loss/backward"))
+            self.assertNotIn(result, ancestors(operations, prefix + "micro0/lm_head"))
+            first_prep = prefix + "micro0/root/gather/cast/parameter_prepare"
+            self.assertIn(prefix + "micro0/loss_tokens", ancestors(operations, first_prep))
             optimizer = prefix + "optimizer/adamw/optimizer_workspace_prepare"
             self.assertIn(prefix + "optimizer/norm_reduce", ancestors(operations, optimizer))
+            self.assertIn(prefix + "optimizer/clip", operations[optimizer].depends_on)
             self.assertNotIn(optimizer, ancestors(operations, prefix + "optimizer/norm"))
             for name in ("micro0/root/gather/cast", "micro0/embedding"):
                 self.assertNotIn(prep, ancestors(operations, prefix + name))
-            next_prep = f"round0/epoch0/minibatch1/r{rank}/micro0/root/gather/cast/parameter_prepare"
+            next_prep = f"actor/round0/epoch0/minibatch1/r{rank}/micro0/root/gather/cast/parameter_prepare"
             self.assertIn(prefix + "optimizer/adamw", ancestors(operations, next_prep))
             self.assertTrue(all(f"/r{rank}/" in parent for parent in ancestors(operations, next_prep)))
+            submits = [op for op in plan.operations if op.rank == rank and op.operation_id.endswith("/operator_submit")]
+            self.assertTrue(submits)
+            self.assertTrue(all(op.kind == "host" and op.duration_ns == 100_000 for op in submits))
+            autograd = [op for op in plan.operations if op.rank == rank and op.operation_id.endswith("/autograd_submit")]
+            self.assertTrue(autograd)
+            self.assertTrue(all(op.kind == "host" and op.duration_ns == 100_000 for op in autograd))
+            self.assertIn(prefix + "micro0/layer0/recompute/q_proj/autograd_submit", operations)
+            self.assertNotIn(pack + "/autograd_submit", operations)  # Dedicated preparation already covers pack.
+            self.assertNotIn(gradient, ancestors(operations, gradient + "/autograd_submit"))
+            inputs = [op for op in plan.operations if op.rank == rank and op.operation_id.endswith("/update_input_prepare")]
+            outputs = [op for op in plan.operations if op.rank == rank and op.operation_id.endswith("/update_result_collect")]
+            self.assertEqual(len(inputs), 1)  # Per role, not repeated per minibatch.
+            self.assertEqual(len(outputs), 1)
+            self.assertIn(inputs[0].operation_id, ancestors(operations, first_prep))
+            self.assertIn(f"actor/round0/epoch0/minibatch1/r{rank}/optimizer/adamw", ancestors(operations, outputs[0].operation_id))
 
-    def test_reference_preparation_precedes_each_copy_without_global_gpu_wait(self):
+    def test_forward_return_gates_next_microbatch_on_its_own_rank(self):
         source = add_forwards(small_source())
-        source["settings"]["analytic_transfers"] = True
-        source["transfer_paths"] = {str(rank): ["host", f"pcie{rank}"] for rank in range(2)}
+        # Both forward-only roles use two microbatches here.
+        source["forwards"][1]["ranks"] = deepcopy(source["steps"][0]["ranks"])
         work = FSDP2OperatorWorkload(source)
-        tasks = work.forward_tasks(0, "reference")
-        costs = {t.cost_key: 100 for t in tasks if t.kind == "compute"}
-        original = work.bind_costs(tasks, costs)
-        operations = {op.operation_id: op for op in add_fsdp_preparation(
-            tasks, original, CPU_VMM_PRESETS_NS["preparation"])}
-        for task, before in zip(tasks, original):
-            self.assertTrue(set(before.depends_on) <= set(operations[task.task_id].depends_on))
-            if task.kind == "transfer":
-                prep = operations[task.task_id + "/reference_copy_prepare"]
-                self.assertIn(prep.operation_id, operations[task.task_id].depends_on)
-                self.assertEqual(prep.duration_ns, 800_000)
-                self.assertNotIn(task.task_id, ancestors(operations, prep.operation_id))
-        prefix = "round0/reference/r0/micro0/"
-        layer_prep = prefix + "layer0/gather/h2d/reference_copy_prepare"
-        self.assertNotIn(prefix + "embedding", ancestors(operations, layer_prep))
-        self.assertNotIn(layer_prep, ancestors(operations, prefix + "embedding"))
-
-    @unittest.skipUnless(BINARY.is_file(), "Requires native SimAI/ns-3 DAG frontend")
-    def test_native_preparation_overlaps_submitted_gpu_and_communication(self):
-        tasks = []
-        for rank in range(2):
-            prefix = f"r{rank}/"
-            tasks.extend((
-                TrainingTask(prefix + "rope", rank, "compute", "rope", (), "bf16", (), "forward", "layer"),
-                TrainingTask(prefix + "attention", rank, "compute", "flash_attention_varlen", (), "bf16",
-                             (prefix + "rope",), "forward", "layer"),
-                TrainingTask(prefix + "communication", rank, "all_reduce", "all_reduce", (), "fp32",
-                             (prefix + "rope",), "backward", "layer", communication_bytes=8),
-                TrainingTask(prefix + "pack", rank, "compute", "fsdp_reduce_pack", (), "bf16",
-                             (prefix + "attention",), "backward", "layer")))
-        costs = {(kernel, "bf16", (), ()): duration for kernel, duration in
-                 (("rope", 20_000), ("flash_attention_varlen", 100_000), ("fsdp_reduce_pack", 1_000))}
-        original = tuple(replace(op, state=NodeState()) for op in FSDP2OperatorWorkload.bind_costs(tasks, costs))
-        operations = add_fsdp_preparation(tasks, original, {"gradient_pack_prepare": 30_000})
-        plan = ExecutionPlan(Command("local_prep", "update", 0, (), 0), operations, (), (), (), "synthetic")
-        with tempfile.TemporaryDirectory() as temporary:
-            directory = Path(temporary)
-            inputs(directory, ranks=2)
-            backend = SimAIDagBackend(SimAISimulation(BINARY), directory / "topology.txt",
-                                     directory / "network.conf", directory / "backend")
-            events = []
-            completion = backend.execute(plan, on_operation=events.append)
-        times = {(event.operation_id, event.phase): event.time_ns for event in events}
-        for rank in range(2):
-            prefix = f"r{rank}/"
-            self.assertEqual(times[prefix + "rope", "start"], 0)
-            self.assertEqual(times[prefix + "pack/gradient_pack_prepare", "start"], 20_000)
-            self.assertEqual(times[prefix + "attention", "start"], 20_000)
-            self.assertLess(times[prefix + "communication", "start"],
-                            times[prefix + "pack/gradient_pack_prepare", "complete"])
-            self.assertEqual(times[prefix + "pack/gradient_pack_prepare", "complete"], 50_000)
-            self.assertEqual(times[prefix + "pack", "start"], 120_000)
-        # The 30 us host preparation is hidden by 100 us GPU work, not added to it.
-        self.assertEqual(completion.end_ns, 121_000)
+        samples = {sample: GeneratedSample(Request(sample, "g", 0, 4, 0), batch["tokens"] - 4, "synthetic")
+                   for rank in source["steps"][0]["ranks"] for batch in rank["micro_batches"]
+                   for sample in batch["sample_ids"]}
+        for role, result_name in (("old_log_prob", "entropy"), ("reference", "logprob")):
+            costs = {t.cost_key: 100 for t in work.forward_tasks(0, role) if t.kind == "compute"}
+            model = FSDP2ForwardModel(work, costs, "synthetic", role=role,
+                                     preparation_delays_ns=CONTROL_PRESETS_NS["preparation"],
+                                     role_io_delays_ns=CONTROL_PRESETS_NS["role_io"])
+            plan, = model.prepare(Command(role, role, 0, tuple(samples), 0, 0), (), samples)
+            operations = {op.operation_id: op for op in plan.operations}
+            for rank in range(2):
+                prefix = f"round0/{role}/r{rank}/"
+                result = prefix + f"micro0/{result_name}"
+                gate = result + "/result_ready"
+                self.assertEqual(operations[gate].duration_ns, 0)
+                self.assertIn(result, operations[gate].depends_on)
+                prep_name = "parameter_prepare" if role == "old_log_prob" else "reference_copy_prepare"
+                operation = "cast" if role == "old_log_prob" else "h2d"
+                next_prep = prefix + f"micro1/root/gather/{operation}/{prep_name}"
+                self.assertIn(gate, ancestors(operations, next_prep))
+                self.assertTrue(all(f"/r{rank}/" in p for p in ancestors(operations, next_prep)))
+                self.assertNotIn(gate, ancestors(operations, result))
+                # A module submission waits for preceding CPU work, not its
+                # own GPU completion; unit preparation covers FSDP hooks once.
+                submit = prefix + "micro0/layer0/forward/q_proj/operator_submit"
+                self.assertEqual(operations[submit].duration_ns, 100_000)
+                self.assertNotIn(prefix + "micro0/layer0/forward/q_proj", ancestors(operations, submit))
+                gather = prefix + f"micro0/layer0/gather/{operation}"
+                self.assertNotIn(gather + "/operator_submit", operations)
 
 
 if __name__ == "__main__":

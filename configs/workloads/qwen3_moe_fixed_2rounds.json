@@ -1,0 +1,140 @@
+{
+  "rounds": [
+    {
+      "samples": [
+        {
+          "sample_id": "r0g0s0",
+          "group_id": "r0g0",
+          "prompt_tokens": 16,
+          "output_tokens": 4
+        },
+        {
+          "sample_id": "r0g0s1",
+          "group_id": "r0g0",
+          "prompt_tokens": 16,
+          "output_tokens": 6
+        },
+        {
+          "sample_id": "r0g0s2",
+          "group_id": "r0g0",
+          "prompt_tokens": 16,
+          "output_tokens": 8
+        },
+        {
+          "sample_id": "r0g0s3",
+          "group_id": "r0g0",
+          "prompt_tokens": 16,
+          "output_tokens": 10
+        },
+        {
+          "sample_id": "r0g1s0",
+          "group_id": "r0g1",
+          "prompt_tokens": 24,
+          "output_tokens": 4
+        },
+        {
+          "sample_id": "r0g1s1",
+          "group_id": "r0g1",
+          "prompt_tokens": 24,
+          "output_tokens": 6
+        },
+        {
+          "sample_id": "r0g1s2",
+          "group_id": "r0g1",
+          "prompt_tokens": 24,
+          "output_tokens": 8
+        },
+        {
+          "sample_id": "r0g1s3",
+          "group_id": "r0g1",
+          "prompt_tokens": 24,
+          "output_tokens": 10
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "r0g0s0",
+              "r0g0s1",
+              "r0g0s2",
+              "r0g0s3",
+              "r0g1s0",
+              "r0g1s1",
+              "r0g1s2",
+              "r0g1s3"
+            ]
+          ]
+        ]
+      }
+    },
+    {
+      "samples": [
+        {
+          "sample_id": "r1g0s0",
+          "group_id": "r1g0",
+          "prompt_tokens": 16,
+          "output_tokens": 4
+        },
+        {
+          "sample_id": "r1g0s1",
+          "group_id": "r1g0",
+          "prompt_tokens": 16,
+          "output_tokens": 6
+        },
+        {
+          "sample_id": "r1g0s2",
+          "group_id": "r1g0",
+          "prompt_tokens": 16,
+          "output_tokens": 8
+        },
+        {
+          "sample_id": "r1g0s3",
+          "group_id": "r1g0",
+          "prompt_tokens": 16,
+          "output_tokens": 10
+        },
+        {
+          "sample_id": "r1g1s0",
+          "group_id": "r1g1",
+          "prompt_tokens": 24,
+          "output_tokens": 4
+        },
+        {
+          "sample_id": "r1g1s1",
+          "group_id": "r1g1",
+          "prompt_tokens": 24,
+          "output_tokens": 6
+        },
+        {
+          "sample_id": "r1g1s2",
+          "group_id": "r1g1",
+          "prompt_tokens": 24,
+          "output_tokens": 8
+        },
+        {
+          "sample_id": "r1g1s3",
+          "group_id": "r1g1",
+          "prompt_tokens": 24,
+          "output_tokens": 10
+        }
+      ],
+      "training": {
+        "epochs": [
+          [
+            [
+              "r1g0s0",
+              "r1g0s1",
+              "r1g0s2",
+              "r1g0s3",
+              "r1g1s0",
+              "r1g1s1",
+              "r1g1s2",
+              "r1g1s3"
+            ]
+          ]
+        ]
+      }
+    }
+  ]
+}

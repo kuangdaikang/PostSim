@@ -1,0 +1,78 @@
+{
+  "model_type": "ivideogpt",
+  "checkpoint": "thuml/ivideogpt-bair-64-act-cond",
+  "transformer_config": {
+    "architectures": [
+      "LlamaForCausalLM"
+    ],
+    "attention_bias": false,
+    "attention_dropout": 0.1,
+    "bos_token_id": 50256,
+    "eos_token_id": 50256,
+    "hidden_act": "silu",
+    "hidden_size": 768,
+    "initializer_range": 0.02,
+    "intermediate_size": 3072,
+    "max_length": 1024,
+    "max_position_embeddings": 1024,
+    "model_type": "llama",
+    "num_attention_heads": 12,
+    "num_hidden_layers": 12,
+    "num_key_value_heads": 12,
+    "pretraining_tp": 1,
+    "rms_norm_eps": 1e-06,
+    "rope_scaling": null,
+    "rope_theta": 10000.0,
+    "tie_word_embeddings": false,
+    "torch_dtype": "float32",
+    "transformers_version": "4.38.2",
+    "use_cache": true,
+    "vocab_size": 16386
+  },
+  "tokenizer_config": {
+    "_class_name": "CompressiveVQModel",
+    "_diffusers_version": "0.27.0.dev0",
+    "act_fn": "silu",
+    "block_out_channels": [
+      128,
+      256,
+      512
+    ],
+    "context_length": 1,
+    "down_block_types": [
+      "DownEncoderBlock2D",
+      "DownEncoderBlock2D",
+      "DownEncoderBlock2D"
+    ],
+    "force_upcast": true,
+    "in_channels": 3,
+    "latent_channels": 64,
+    "layers_per_block": 2,
+    "lookup_from_codebook": true,
+    "max_att_resolution": 16,
+    "mid_block_add_attention": false,
+    "norm_num_groups": 32,
+    "norm_type": "group",
+    "num_dyn_embeddings": 8192,
+    "num_vq_embeddings": 8192,
+    "out_channels": 3,
+    "patch_size": 4,
+    "resolution": 64,
+    "sample_size": 32,
+    "scaling_factor": 0.18215,
+    "up_block_types": [
+      "UpDecoderBlock2D",
+      "UpDecoderBlock2D",
+      "UpDecoderBlock2D"
+    ],
+    "vq_embed_dim": null
+  },
+  "parameter_dtype": "float32",
+  "compute_dtype": "bfloat16",
+  "action_dimensions": 4,
+  "generation": {
+    "do_sample": true,
+    "temperature": 1.0,
+    "top_k": 100
+  }
+}

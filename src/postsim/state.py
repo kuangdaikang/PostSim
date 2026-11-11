@@ -30,11 +30,12 @@ class StorageLedger:
         self.capacities = dict(capacities)
         self.allocations: dict[str, Allocation] = {}
         self.views: dict[str, str] = {}
+        self._used_bytes = {device: 0 for device in capacities}
         self.peak_bytes = {device: 0 for device in capacities}
         self._admissions: dict[str, Admission] = {}
 
     def used(self, device: str) -> int:
-        return sum(a.size_bytes for a in self.allocations.values() if a.device == device)
+        return self._used_bytes.get(device, 0)
 
     def allocate(self, allocation_id: str, device: str, size: int) -> None:
         if allocation_id in self.allocations or device not in self.capacities:
@@ -45,6 +46,7 @@ class StorageLedger:
             raise CapacityExceeded(f"{device}: requires {size} additional bytes; "
                                    f"{self.used(device)}/{self.capacities[device]} used")
         self.allocations[allocation_id] = Allocation(device, size)
+        self._used_bytes[device] += size
         self.peak_bytes[device] = max(self.peak_bytes[device], self.used(device))
 
     def bind(self, view: str, allocation_id: str) -> None:
@@ -70,6 +72,7 @@ class StorageLedger:
         if allocation_id in self.views.values():
             raise StateConflict(f"Allocation still has logical views: {allocation_id}")
         del self.allocations[allocation_id]
+        self._used_bytes[allocation.device] -= allocation.size_bytes
 
     def admit(self, owner: str, transient: tuple[tuple[str, str, int], ...],
               reads: tuple[str, ...], writes: tuple[str, ...],
@@ -109,15 +112,16 @@ class StorageLedger:
             if a.writer or (allocation_id in write_ids and a.readers):
                 raise StateConflict(f"Conflicting allocation access: {allocation_id}")
         created = []
-        old_peak = dict(self.peak_bytes)
+        old_peak = {device: self.peak_bytes[device] for _, device, _ in transient if device in self.peak_bytes}
         try:
             for allocation_id, device, size in transient:
                 self.allocate(allocation_id, device, size)
                 created.append(allocation_id)
         except Exception:
             for allocation_id in created:
-                del self.allocations[allocation_id]
-            self.peak_bytes = old_peak
+                allocation = self.allocations.pop(allocation_id)
+                self._used_bytes[allocation.device] -= allocation.size_bytes
+            self.peak_bytes.update(old_peak)
             raise
         for allocation_id in read_ids:
             self.allocations[allocation_id].readers.add(owner)
@@ -167,18 +171,30 @@ class StorageLedger:
 class VersionState:
     def __init__(self):
         self.training_version = self.published_version = 0
+        self.critic_version = 0
         self.updates: list[dict] = []
         self.publications: list[dict] = []
 
     def update(self, parent: int, version: int, sample_ids: tuple[str, ...],
-               round_id: int, epoch_id: int, minibatch_id: int, completed_ns: int) -> None:
-        if parent != self.training_version or version != parent + 1:
+               round_id: int, epoch_id: int, minibatch_id: int, completed_ns: int, *, component="actor") -> None:
+        current = self.for_component(component)
+        if parent != current or version != parent + 1:
             raise StateConflict("Update must consume the current training version")
-        record = {"parent": parent, "version": version, "samples": list(sample_ids),
+        record = {"component": component, "parent": parent, "version": version, "samples": list(sample_ids),
                   "round": round_id, "epoch": epoch_id, "minibatch": minibatch_id,
                   "completed_ns": completed_ns}
         self.updates.append(record)
-        self.training_version = version
+        if component == "actor":
+            self.training_version = version
+        else:
+            self.critic_version = version
+
+    def for_component(self, component):
+        if component == "actor":
+            return self.training_version
+        if component == "critic":
+            return self.critic_version
+        raise StateConflict(f"No trainable component: {component}")
 
     def publish(self, version: int, completed_ns: int) -> None:
         if version != self.training_version:
@@ -188,6 +204,7 @@ class VersionState:
 
     def snapshot(self) -> dict:
         return {"training_version": self.training_version,
+                "critic_version": self.critic_version,
                 "published_version": self.published_version,
                 "updates": list(self.updates),
                 "publications": list(self.publications)}

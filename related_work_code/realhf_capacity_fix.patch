@@ -1,0 +1,84 @@
+diff --git a/csrc/search/rpc.cpp b/csrc/search/rpc.cpp
+--- a/csrc/search/rpc.cpp
++++ b/csrc/search/rpc.cpp
+@@ -27,10 +27,21 @@
+     return true;
+   }
+   if (is_all_overlap(device_meshes, rpc_exe->device_mesh)) {
++    // Calls using the same model replica and physical layout share resident
++    // storage. Keep the largest footprint (e.g. training adds optimizer state).
++    uint64_t shared_static = 0;
++    for (RPCExecution *other : rpc_executions) {
++      if (other->rpc_ptr->model_name == rpc_exe->rpc_ptr->model_name
++          && other->model_parallel_strategy == rpc_exe->model_parallel_strategy
++          && other->device_mesh.global_mesh_name == rpc_exe->device_mesh.global_mesh_name
++          && other->device_mesh.mapping == rpc_exe->device_mesh.mapping) {
++        shared_static = std::max(shared_static, other->static_mem);
++      }
++    }
+     rpc_executions.insert(rpc_exe);
+     // bool dm_in_group = device_meshes.find(&rpc_exe -> device_mesh) != device_meshes.end();
+     device_meshes.insert(&rpc_exe->device_mesh);
+-    mem_static += rpc_exe->static_mem;
++    mem_static += rpc_exe->static_mem - std::min(shared_static, rpc_exe->static_mem);
+     mem_active = std::max(mem_active, rpc_exe->mem - rpc_exe->static_mem);
+     return true;
+   }
+diff --git a/realhf/search_engine/estimate.py b/realhf/search_engine/estimate.py
+--- a/realhf/search_engine/estimate.py
++++ b/realhf/search_engine/estimate.py
+@@ -17,6 +17,7 @@
+ from realhf.api.core.dfg import MFCDef, ModelFamily, ModelInterfaceType
+ from realhf.api.core.model_api import ReaLModelConfig
+ from realhf.api.quickstart.model import ParallelismConfig
++from realhf.impl.model.nn.real_llm_parallel import ReaLModelParamCount
+ from realhf.search_engine.param_realloc import estimate_param_realloc_time_cost
+ from realhf.search_engine.utils import load_model_config
+ 
+@@ -375,12 +376,15 @@
+ 
+ 
+ def estimate_model_size(model_config: ReaLModelConfig):
+-    h = model_config.hidden_dim
+-    i = model_config.intermediate_dim
+-    v = model_config.vocab_size
+-    L = model_config.n_layers
+-    # for llama actor only
+-    n_params = 3 * v * h + (3 * h * i + 4 * h * h) * L
++    # Use the same tensor shapes as the runtime/reallocation planner, including
++    # GQA, normalization, biases and tied input/output embeddings.
++    n_params = ReaLModelParamCount.embed(model_config, 1)
++    n_params += sum(
++        ReaLModelParamCount.tblock(model_config, layer, 1)
++        for layer in range(model_config.n_layers)
++    )
++    if not model_config.tied_embedding:
++        n_params += ReaLModelParamCount.head(model_config, 1)
+     return 2 * n_params
+ 
+ 
+@@ -394,20 +398,20 @@
+     offload_optimizer: bool = False,
+     n_ppo_minibatches: int = 1,
+     num_gen_tokens: int = 128,
++    parameter_count: Optional[int] = None,
+ ):
+     # TODO: improve heuristic
+     interface_type = rpc.interface_type
+     model_config = load_model_config(rpc.model_type._class, rpc.model_path)
+ 
+     h = model_config.hidden_dim
+-    i = model_config.intermediate_dim
+-    v = model_config.vocab_size
+     s = seq_len
+     gs = num_gen_tokens
+     b = batch_size
+     L = model_config.n_layers
+-    # for llama actor only
+-    n_params = 3 * v * h + (3 * h * i + 4 * h * h) * L
++    # An adapted model can supply its exact structural count (e.g. Q/K norms)
++    # without changing the original per-parameter storage assumptions.
++    n_params = estimate_model_size(model_config) // 2 if parameter_count is None else parameter_count
+     param_mem = 2 * n_params
+     grad_mem = 2 * n_params
+     optimizer_mem = 20 * n_params if not offload_optimizer else 0

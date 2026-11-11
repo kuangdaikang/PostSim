@@ -9,7 +9,7 @@ from .utils import (
 )
 import pandas as pd
 import yaml
-from .memory_model import calculate_sizes
+from .memory_model import calculate_sizes, inference_head_layers
 from .communication import dtype_bytes, vocab_shard_size
 from .gate_function import GateRouter
 from .config_builder import get_device
@@ -1164,7 +1164,7 @@ def _build_trace_ctx(hardware, model, config, tp_size, pp_size, local_ep, ep_tot
                      runtime_max_num_batched_tokens=None, runtime_max_num_seqs=None,
                      tp_dim=None, ep_dim=None, dp_sum_total_len=0, dp_min_total_len=0, num_speculative_tokens=0,
                      dp_rank=0, dp_token_counts=(), cost_provider=None):
-    if dp_rank < 0 or (gate is not None and (dp_rank + 1) * max(local_ep, 1) > ep_total):
+    if dp_rank < 0 or (gate is not None and ep_total > 1 and (dp_rank + 1) * max(local_ep, 1) > ep_total):
         raise ValueError("DP member's local expert ranks exceed the EP group")
     model_type = config.get('model_type')
     if not model_type:
@@ -1234,6 +1234,8 @@ def _build_batch_ctx(batch, ctx):
     # dummy-row contract without auditing those forwards can skip EP calls.
     lm_head_len = (max(len(batch.requests), batch.num_prefill + batch.num_decode)
                    if ctx.num_speculative_tokens > 0 else len(batch.requests))
+    if ctx.config.get("postsim_task") == "classify":
+        lm_head_len = len(batch.pooling_request_ids)
 
     # 4D attention keys: the profiler sweeps (prefill_chunk, prefill_key,
     # n_decode, kv_decode). The kv_decode axis carries a single value per
@@ -2113,7 +2115,7 @@ def _emit_final_layers(ctx, bctx, rows, batch_tag='NONE'):
     The last emitted layer routes its output to REMOTE so the Chakra
     converter places a MEM_STORE node back to CPU.
     """
-    head_layers = _shared_layers(ctx.perf_db, "head")
+    head_layers = inference_head_layers(ctx.config, ctx.perf_db["architecture"])
     idle = bctx.lm_head_len == 0
     if idle:
         # The dummy forward still runs its final norm, but no logits/sampling.
@@ -2245,7 +2247,16 @@ def _synthesize_trace(hardware, model, config, tp_size, pp_size, local_ep, ep_to
     block_starts = []
 
     rows = []
-    written = _emit_prologue(ctx, bctx, rows)
+    for event in getattr(batch, 'vision_execution', ()):
+        communication = _with_dim('ALLREDUCE', ctx.tp_dim) if event['all_reduce_bytes'] else 'NONE'
+        rows.append(('vision_' + event['name'].replace('/', '_'), str(event['gpu_active_ns']),
+            'REMOTE' if not rows else 'LOCAL', '0', 'LOCAL', '0', 'LOCAL', '0', communication, str(event['all_reduce_bytes']), 'NONE'))
+    _emit_prologue(ctx, bctx, rows)
+    language = getattr(batch, 'vision_language', None)
+    if language is not None:
+        rows.append(('media_merge', str(language['prepare_ns']), 'LOCAL', '0', 'LOCAL', '0',
+                     'LOCAL', '0', 'NONE', '0', 'NONE'))
+    written = len(rows)
 
     # Transformer blocks
     num_layers = config['num_hidden_layers']
@@ -2267,10 +2278,20 @@ def _synthesize_trace(hardware, model, config, tp_size, pp_size, local_ep, ep_to
         block_starts.append(written)
         rows.extend(block_lines)
         written += len(block_lines)
+        if language is not None and layer_num < batch.vision_levels:
+            rows.append((f'deepstack_add_{layer_num}', str(language['deepstack_add_ns']),
+                'LOCAL', '0', 'LOCAL', '0', 'LOCAL', '0', 'NONE', '0', 'NONE'))
+            written += 1
         block_power.flush(ctx, enable_attn_offloading)
 
     # Final layers
     _emit_final_layers(ctx, bctx, rows)
+    if language is not None:
+        # The native final-layer sequence includes logits/sampling. Reinsert
+        # buffer clear after final norm, matching Qwen3-VL.forward's lifetime.
+        position = next(i + 1 for i, row in enumerate(rows) if len(row) == 11 and row[0] == 'final_layernorm')
+        rows.insert(position, ('deepstack_clear', str(language['clear_ns']), 'LOCAL', '0', 'LOCAL', '0',
+                               'LOCAL', '0', 'NONE', '0', 'NONE'))
     _emit_drafter(ctx, bctx, rows, str(batch.batch_id))
     _emit_pp_pd_power(ctx, bctx)
 

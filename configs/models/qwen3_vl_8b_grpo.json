@@ -1,0 +1,73 @@
+{
+  "scope": "Qwen3-VL frozen-vision synchronous GRPO; synthetic media/lengths for functional simulation",
+  "model_name": "Qwen/Qwen3-VL-8B-Instruct",
+  "model_config": "architectures/qwen3_vl_8b.json",
+  "workload": "../workloads/qwen3_vl_fixed_media.json",
+  "logprob_kernel": "flash_cross_entropy",
+  "verl": {
+    "algorithm.adv_estimator": "grpo",
+    "trainer.use_v1": true,
+    "trainer.v1.trainer_mode": "sync",
+    "trainer.balance_batch": false,
+    "data.train_batch_size": 2,
+    "actor_rollout_ref.actor.strategy": "fsdp2",
+    "actor_rollout_ref.actor.fsdp_config.strategy": "fsdp2",
+    "actor_rollout_ref.ref.fsdp_config.strategy": "fsdp2",
+    "actor_rollout_ref.actor.use_torch_compile": false,
+    "actor_rollout_ref.actor.fsdp_config.use_torch_compile": false,
+    "actor_rollout_ref.ref.fsdp_config.use_torch_compile": false,
+    "actor_rollout_ref.ref.fsdp_config.param_offload": true,
+    "actor_rollout_ref.actor.use_kl_loss": true,
+    "actor_rollout_ref.actor.ppo_mini_batch_size": 2,
+    "actor_rollout_ref.actor.ppo_epochs": 1,
+    "actor_rollout_ref.actor.shuffle": false,
+    "actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": 1,
+    "actor_rollout_ref.rollout.name": "vllm",
+    "actor_rollout_ref.rollout.n": 2,
+    "actor_rollout_ref.rollout.log_prob_micro_batch_size_per_gpu": 1,
+    "actor_rollout_ref.ref.log_prob_micro_batch_size_per_gpu": 1,
+    "actor_rollout_ref.rollout.tensor_model_parallel_size": 2,
+    "actor_rollout_ref.actor.freeze_vision_tower": true,
+    "actor_rollout_ref.rollout.max_model_len": 2048
+  },
+  "generation": {
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": 1024,
+    "gpu_memory_utilization": 0.2,
+    "block_size": 16,
+    "enable_chunked_prefill": true,
+    "long_prefill_token_threshold": 0,
+    "reserve_full_isl": true,
+    "async_scheduling": true,
+    "dtype": "bfloat16",
+    "kv_cache_dtype": "bfloat16",
+    "cudagraph": {
+      "mode": "FULL_AND_PIECEWISE",
+      "capture_sizes": [
+        1,
+        2,
+        4,
+        8,
+        16,
+        24,
+        32,
+        40,
+        48,
+        56,
+        64
+      ],
+      "enable_sp": false
+    }
+  },
+  "sampling": {
+    "temperature": 0.7,
+    "top_k": 20,
+    "top_p": 0.8,
+    "logprobs": 0,
+    "logprobs_mode": "processed_logprobs"
+  },
+  "limitations": [
+    "VLM GRPO with frozen visual encoder and merger; full native publication after level-2 sleep.",
+    "Media and lengths are specified performance workload, not a real training trace; component costs are engineering estimates."
+  ]
+}

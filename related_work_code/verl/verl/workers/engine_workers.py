@@ -604,6 +604,9 @@ class ActorRolloutRefWorker(Worker, DistProfilerExtension):
                 omega_conf_to_dataclass(self._omega_profiler_config) if self._omega_profiler_config else None
             )
 
+            if actor_config.engine.strategy == "fsdp2":
+                actor_config.engine.freeze_vision_tower = actor_config.freeze_vision_tower
+
             actor_training_config = TrainingWorkerConfig(
                 model_type=actor_config.model_config.get("model_type", "language_model"),
                 model_config=actor_config.model_config,

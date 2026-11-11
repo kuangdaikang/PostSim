@@ -1,0 +1,246 @@
+diff --git a/csrc/search/rpc.cpp b/csrc/search/rpc.cpp
+index 2d3ad88..0f3fdcb 100644
+--- a/csrc/search/rpc.cpp
++++ b/csrc/search/rpc.cpp
+@@ -126,7 +126,7 @@ uint64_t parameter_sync_cost(uint64_t model_size, RPCExecution *src, RPCExecutio
+   return cost_table[key];
+ }
+ 
+-void RPCInstance::resolve_parameter_sync(std::vector<RPCInstance *> tmp_graph,
++void RPCInstance::resolve_parameter_sync(std::vector<RPCInstance *> &tmp_graph,
+                                          std::unordered_map<std::string, uint64_t> &cost_table) {
+   // add parameter synchronization edges
+   if (!param_sync) return;
+@@ -141,76 +141,48 @@ void RPCInstance::resolve_parameter_sync(std::vector<RPCInstance *> tmp_graph,
+   //             << param_sync_rpc_exe_ptr -> rpc_ptr -> rpc_name << " to "
+   //             << rpc_exe_ptr -> rpc_ptr -> rpc_name << std::endl;
+ 
+-  // add param sync from src to dst
+-  RPCExecution *from_src_exe =
+-      new RPCExecution(rpc_ptr, param_sync_rpc_exe_ptr->device_mesh,
+-                       param_sync_rpc_exe_ptr->model_parallel_strategy, from_cost, 0, 0);
+-  RPCInstance *from_src = new RPCInstance(rpc_ptr, id, name + ":from_src");
+-  from_src->rpc_exe_ptr = from_src_exe;
+-
+-  RPCExecution *from_dst_exe = new RPCExecution(
+-      rpc_ptr, rpc_exe_ptr->device_mesh, rpc_exe_ptr->model_parallel_strategy, from_cost, 0, 0);
+-  RPCInstance *from_dst = new RPCInstance(rpc_ptr, id, name + ":from_dst");
+-  from_dst->rpc_exe_ptr = from_dst_exe;
+-
+-  // bool overlap = src -> rpc_exe_ptr -> device_mesh.overlap(
+-  //                 dst -> rpc_exe_ptr -> device_mesh);
+-
+-  for (RPCInstance *parent : parents) {
++  // One transfer occupies both endpoint meshes for one communication duration.
++  const DeviceMesh &src_mesh = param_sync_rpc_exe_ptr->device_mesh;
++  const DeviceMesh &dst_mesh = rpc_exe_ptr->device_mesh;
++  auto mapping = src_mesh.mapping;
++  for (int i = 0; i < src_mesh.n_nodes; ++i) {
++    for (int j = 0; j < src_mesh.n_gpus_per_node; ++j) {
++      mapping[i][j] = mapping[i][j] || dst_mesh.mapping[i][j];
++    }
++  }
++  auto *sync_mesh = new DeviceMesh(src_mesh.n_nodes, src_mesh.n_gpus_per_node,
++                                  mapping, src_mesh.global_mesh_name, name + ":sync");
++  tmp_meshes.push_back(sync_mesh);
++  auto make_sync = [&](const std::string &suffix, uint64_t cost) {
++    auto *exe = new RPCExecution(rpc_ptr, *sync_mesh,
++                                 rpc_exe_ptr->model_parallel_strategy, cost, 0, 0);
++    auto *node = new RPCInstance(rpc_ptr, id, name + suffix);
++    node->rpc_exe_ptr = exe;
++    tmp_graph.push_back(node);
++    tmp_ris.push_back(node);
++    tmp_exes.push_back(exe);
++    return node;
++  };
++  RPCInstance *from = make_sync(":from", from_cost);
++  RPCInstance *to = make_sync(":to", to_cost);
++
++  for (RPCInstance *parent : tmp_parents) {
+     parent->remove_tmp_child(this);
+-    from_src->add_tmp_parent(parent);
+-    from_dst->add_tmp_parent(parent);
+-    parent->add_tmp_child(from_src);
+-    parent->add_tmp_child(from_dst);
++    from->add_tmp_parent(parent);
++    parent->add_tmp_child(from);
+   }
+   this->tmp_parents.clear();
++  from->add_tmp_child(this);
++  this->add_tmp_parent(from);
+ 
+-  from_src->add_tmp_child(this);
+-  from_dst->add_tmp_child(this);
+-  this->add_tmp_parent(from_src);
+-  this->add_tmp_parent(from_dst);
+-
+-  tmp_graph.push_back(from_src);
+-  tmp_graph.push_back(from_dst);
+-
+-  tmp_ris.push_back(from_src);
+-  tmp_ris.push_back(from_dst);
+-  tmp_exes.push_back(from_src_exe);
+-  tmp_exes.push_back(from_dst_exe);
+-
+-  // add param sync from dst to src
+-  RPCExecution *to_src_exe = new RPCExecution(rpc_ptr, rpc_exe_ptr->device_mesh,
+-                                              rpc_exe_ptr->model_parallel_strategy, to_cost, 0, 0);
+-  RPCInstance *to_src = new RPCInstance(rpc_ptr, id, name + ":to_src");
+-  to_src->rpc_exe_ptr = to_src_exe;
+-
+-  RPCExecution *to_dst_exe =
+-      new RPCExecution(rpc_ptr, param_sync_rpc_exe_ptr->device_mesh,
+-                       param_sync_rpc_exe_ptr->model_parallel_strategy, to_cost, 0, 0);
+-  RPCInstance *to_dst = new RPCInstance(rpc_ptr, id, name + ":to_dst");
+-  to_dst->rpc_exe_ptr = to_dst_exe;
+-
+-  for (RPCInstance *child : children) {
++  for (RPCInstance *child : tmp_children) {
+     child->remove_tmp_parent(this);
+-    to_src->add_tmp_child(child);
+-    to_dst->add_tmp_child(child);
+-    child->add_tmp_parent(to_src);
+-    child->add_tmp_parent(to_dst);
++    to->add_tmp_child(child);
++    child->add_tmp_parent(to);
+   }
+   this->tmp_children.clear();
+-
+-  to_src->add_tmp_parent(this);
+-  to_dst->add_tmp_parent(this);
+-  this->add_tmp_child(to_src);
+-  this->add_tmp_child(to_dst);
+-
+-  tmp_graph.push_back(to_src);
+-  tmp_graph.push_back(to_dst);
+-
+-  tmp_ris.push_back(to_src);
+-  tmp_ris.push_back(to_dst);
+-  tmp_exes.push_back(to_src_exe);
+-  tmp_exes.push_back(to_dst_exe);
++  to->add_tmp_parent(this);
++  this->add_tmp_child(to);
+ }
+ 
+ CommStats::CommStats(uint64_t local_send, uint64_t local_recv, uint64_t remote_send,
+@@ -230,4 +202,4 @@ CommStats::CommStats(uint64_t local_send, uint64_t local_recv, uint64_t remote_s
+ std::string RPCExecution::to_string() {
+   return rpc_ptr->rpc_name + " on " + device_mesh.name
+          + ", parallel strategy: " + model_parallel_strategy.to_string();
+-};
+\ No newline at end of file
++};
+diff --git a/csrc/search/rpc.hpp b/csrc/search/rpc.hpp
+index f9b9792..e59f213 100644
+--- a/csrc/search/rpc.hpp
++++ b/csrc/search/rpc.hpp
+@@ -78,6 +78,7 @@ class RPCInstance {
+   std::vector<RPCInstance *> tmp_parents;
+   std::vector<RPCInstance *> tmp_ris;    // pointers to tmp rpc instances
+   std::vector<RPCExecution *> tmp_exes;  // pointers to tmp rpc executions
++  std::vector<DeviceMesh *> tmp_meshes;  // joint meshes owned by temporary syncs
+ 
+   RPCExecution *rpc_exe_ptr = nullptr;
+   RPCExecution *param_sync_rpc_exe_ptr = nullptr;
+@@ -100,7 +101,7 @@ class RPCInstance {
+   void remove_tmp_parent(RPCInstance *parent);
+   void remove_tmp_child(RPCInstance *child);
+ 
+-  void resolve_parameter_sync(std::vector<RPCInstance *> tmp_graph,
++  void resolve_parameter_sync(std::vector<RPCInstance *> &tmp_graph,
+                               std::unordered_map<std::string, uint64_t> &cost_table);
+   // void resolve_offload(std::vector<RPCInstance*> tmp_graph,
+   //                      CommStats& comm_stats);
+@@ -118,4 +119,4 @@ uint64_t remote_param_sync_size(uint64_t size, RPCExecution *src, RPCExecution *
+ //     ModelConfig(std::string model_name, uint64_t param_size_bytes);
+ // };
+ 
+-#endif
+\ No newline at end of file
++#endif
+diff --git a/csrc/search/simulate.cpp b/csrc/search/simulate.cpp
+index 223e33c..b079528 100644
+--- a/csrc/search/simulate.cpp
++++ b/csrc/search/simulate.cpp
+@@ -34,6 +34,12 @@ SimulateResult simulate(
+   uint64_t oom_penalty = 3;
+   int num_rpcs = static_cast<int>(sorted_rpc_names.size());
+ 
++  for (RPCInstance *node : graph) {
++    node->param_sync = false;
++    node->param_sync_rpc_exe_ptr = nullptr;
++    node->param_sync_size = 0;
++  }
++
+   for (int i = 0; i < num_rpcs; i++) {
+     std::string rpc_name = sorted_rpc_names[i];
+     RPC *rpc = rpc_table[rpc_name];
+@@ -42,19 +48,32 @@ SimulateResult simulate(
+     for (auto &ri : ri_table[rpc_name]) {
+       ri->rpc_exe_ptr = rpc_exe;  // assign rpc_exe to rpc_instance
+     }
++    grouped_rpc_exe.add(rpc_exe);
++  }
++
++  // Bind after all executions are assigned, so same-layout calls cannot
++  // overwrite the actor's different-layout synchronization destination.
++  for (int i = 0; i < num_rpcs; i++) {
++    std::string rpc_name = sorted_rpc_names[i];
++    RPC *rpc = rpc_table[rpc_name];
++    RPCExecution *rpc_exe = rpc_exe_table[rpc_name][index[i]];
+ 
+     // dirty implementation, check whether instance is hooked with param syncs
+     for (auto &rpc_instance : model_name_ri_table[rpc->model_name]) {
+       if (rpc_instance->rpc_ptr->interface_type == "ModelInterfaceType.TRAIN_STEP"
+           && rpc->interface_type != "ModelInterfaceType.TRAIN_STEP") {
++        RPCExecution *train = rpc_instance->rpc_exe_ptr;
++        if (train->model_parallel_strategy == rpc_exe->model_parallel_strategy
++            && train->device_mesh.global_mesh_name == rpc_exe->device_mesh.global_mesh_name
++            && train->device_mesh.mapping == rpc_exe->device_mesh.mapping) {
++          continue;
++        }
+         // param_dst[rpc -> model_name] = rpc_exe;
+         rpc_instance->param_sync = true;
+         rpc_instance->param_sync_size = model_sizes[rpc_instance->rpc_ptr->model_name];
+         rpc_instance->param_sync_rpc_exe_ptr = rpc_exe;
+       }
+     }
+-    grouped_rpc_exe.add(rpc_exe);
+-    std::string model_name = rpc->model_name;
+   }
+ 
+   // rpc_instances: list of rpc instances, graph
+@@ -71,6 +90,8 @@ SimulateResult simulate(
+     tmp_graph.push_back(node);
+     node->tmp_children = node->children;
+     node->tmp_parents = node->parents;
++  }
++  for (RPCInstance *node : graph) {
+     // std::cout << "Resolve parameter sync: " << node -> name
+     //           << " " << node -> param_sync << std::endl;
+     node->resolve_parameter_sync(tmp_graph, cost_table);
+@@ -81,7 +102,7 @@ SimulateResult simulate(
+   for (RPCInstance *node : tmp_graph) {
+     // std::cout << "Node: " << node -> name << " parents: "
+     //           << node -> parents.size() << std::endl;
+-    if (node->parents.size() == 0) ready_queue.push(node);
++    if (node->tmp_parents.empty()) ready_queue.push(node);
+ 
+     // init device meshes
+     RPCExecution *rpc_exe = node->rpc_exe_ptr;
+@@ -187,6 +208,8 @@ SimulateResult simulate(
+ 
+     for (RPCExecution *ptr : node->tmp_exes) { delete ptr; }
+     node->tmp_exes.clear();
++    for (DeviceMesh *ptr : node->tmp_meshes) { delete ptr; }
++    node->tmp_meshes.clear();
+   }
+ 
+   uint64_t current_mem = grouped_rpc_exe.total_mem_cost();
+@@ -241,4 +264,4 @@ void mergeMinEndTimeQueues(MinEndTimeQueue &target, MinEndTimeQueue &q1) {
+     if (!isPresent(target, pq1.top())) target.insert(pq1.top());
+     pq1.pop();
+   }
+-}
+\ No newline at end of file
++}

@@ -13,12 +13,16 @@
 # limitations under the License.
 
 import asyncio
+import base64
 import logging
+import mimetypes
 import os
+from pathlib import Path
 
 import aiohttp
 import numpy as np
 import ray
+import torch
 from omegaconf import DictConfig, open_dict
 from ray.actor import ActorHandle
 from tensordict import TensorDict
@@ -26,7 +30,7 @@ from tensordict import TensorDict
 from verl.protocol import DataProto, pad_dataproto_to_divisor
 from verl.single_controller.ray.base import RayResourcePool
 from verl.trainer.ppo.reward import load_reward_manager, resolve_reward_manager_cls
-from verl.utils import hf_tokenizer
+from verl.utils import hf_processor, hf_tokenizer
 from verl.utils.fs import copy_to_local
 from verl.utils.ray_utils import get_event_loop
 
@@ -34,6 +38,59 @@ from .reward_model import RewardModelManager
 
 logger = logging.getLogger(__file__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "WARN"))
+
+
+async def _classification_media_payload(chat, image_patch_size):
+    """Preserve media in the native vLLM chat-classification request."""
+    from vllm.multimodal.utils import encode_image_url, encode_video_url
+    from verl.utils.dataset.vision_utils import process_image, process_video
+
+    messages, video_options, encoded_video_urls = [], None, False
+    for message in chat:
+        if not isinstance(message["content"], list):
+            messages.append(dict(message))
+            continue
+        content = []
+        for item in message["content"]:
+            kind = item.get("type")
+            if kind == "image":
+                image = dict(item)
+                if image.get("image") is not None:
+                    image.pop("bytes", None)
+                pixels = await asyncio.to_thread(process_image, image, image_patch_size)
+                content.append({"type": "image_url", "image_url": {"url": encode_image_url(pixels)}})
+            elif kind == "video":
+                video = item["video"]
+                if isinstance(video, (str, os.PathLike)):
+                    encoded_video_urls = True
+                    url = os.fspath(video)
+                    if not url.startswith(("http://", "https://", "data:")):
+                        path = Path(url.removeprefix("file://"))
+                        media_type = mimetypes.guess_type(path.name)[0] or "video/mp4"
+                        url = f"data:{media_type};base64," + base64.b64encode(path.read_bytes()).decode()
+                else:
+                    pixels, metadata = await asyncio.to_thread(process_video, item,
+                        image_patch_size=image_patch_size, return_video_metadata=True)
+                    frames = pixels.permute(0, 2, 3, 1).clamp(0, 255).to(dtype=torch.uint8).numpy()
+                    url = encode_video_url(frames)
+                    options = {"num_frames": -1, "do_sample_frames": False,
+                        **{key: metadata[key] for key in ("fps", "frames_indices", "total_num_frames")}}
+                    options["total_num_frames"] = int(options["total_num_frames"])
+                    if video_options is not None and options != video_options:
+                        raise ValueError("vLLM chat classification supports one shared set of in-memory video timing metadata per request")
+                    video_options = options
+                content.append({"type": "video_url", "video_url": {"url": url}})
+            else:
+                if kind == "video_url":
+                    encoded_video_urls = True
+                content.append(dict(item))
+        messages.append(dict(message, content=content))
+    result = {"messages": messages}
+    if video_options is not None:
+        if encoded_video_urls:
+            raise ValueError("vLLM request-level video timing cannot mix original video URLs and in-memory frame sequences")
+        result["media_io_kwargs"] = {"video": video_options}
+    return result
 
 
 def migrate_legacy_reward_impl(config):
@@ -124,9 +181,11 @@ class RewardLoopWorker:
         input_tokenizer_local_path = copy_to_local(input_tokenizer_path)
         self.input_tokenizer = hf_tokenizer(input_tokenizer_local_path, trust_remote_code=True)
         self.reward_model_tokenizer = None
+        self.reward_model_processor = None
         if self.config.reward.reward_model.enable:
             reward_model_tokenizer_local_path = copy_to_local(self.config.reward.reward_model.model_path)
             self.reward_model_tokenizer = hf_tokenizer(reward_model_tokenizer_local_path, trust_remote_code=True)
+            self.reward_model_processor = hf_processor(reward_model_tokenizer_local_path, trust_remote_code=True)
 
         self.reward_manager = load_reward_manager(
             self.config,
@@ -194,7 +253,7 @@ class RewardLoopWorker:
         if last_exception:
             raise last_exception
 
-    async def _preprocess_reward_inputs(self, data: DataProto) -> str:
+    def _reward_chat(self, data: DataProto) -> list:
         assert len(data) == 1, "RewardLoopWorker only support single data item"
         data_item = data[0]
         assert "raw_prompt" in data_item.non_tensor_batch
@@ -212,6 +271,10 @@ class RewardLoopWorker:
         rollout_response = rollout_response.replace(self.input_tokenizer.eos_token, "")
 
         chat.append({"role": "assistant", "content": rollout_response})
+        return chat
+
+    async def _preprocess_reward_inputs(self, data: DataProto) -> str:
+        chat = self._reward_chat(data)
 
         rm_prompt = self.reward_model_tokenizer.apply_chat_template(
             chat,
@@ -229,21 +292,29 @@ class RewardLoopWorker:
         return rm_prompt
 
     async def compute_score_disrm(self, data: DataProto) -> dict:
-        disrm_prompt = await self._preprocess_reward_inputs(data)
         engine_name = self.config.reward.reward_model.rollout.name
         model_name = self.config.reward.reward_model.model_path
         if engine_name == "vllm":
+            chat = self._reward_chat(data)
+            has_media = any(isinstance(message["content"], list)
+                and any(item.get("type") in ("image", "video", "image_url", "video_url")
+                        for item in message["content"]) for message in chat)
+            if has_media:
+                patch_size = self.reward_model_processor.image_processor.patch_size
+                prompt = await _classification_media_payload(chat, patch_size)
+            else:
+                prompt = {"input": await self._preprocess_reward_inputs(data)}
             payloads = {
                 "model": model_name,
-                "input": disrm_prompt,
                 "use_activation": False,
+                **prompt,
             }
             output = await self._post_request(payloads, "classify")
             rm_score = output["data"][-1]["probs"][-1]
         elif engine_name == "sglang":
             payloads = {
                 "model": model_name,
-                "input": disrm_prompt,
+                "input": await self._preprocess_reward_inputs(data),
             }
             output = await self._post_request(payloads, "v1/embeddings")
             rm_score = output["data"][-1]["embedding"][-1]
@@ -253,7 +324,7 @@ class RewardLoopWorker:
 
             payloads = {
                 "model": model_name,
-                "prompt": disrm_prompt,
+                "prompt": await self._preprocess_reward_inputs(data),
                 "return_context_logits": True,
             }
             output = await self._post_request(payloads, "v1/completions")

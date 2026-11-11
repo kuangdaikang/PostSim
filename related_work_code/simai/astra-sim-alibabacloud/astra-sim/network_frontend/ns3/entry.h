@@ -20,6 +20,7 @@
 #define PATH_TO_PGO_CONFIG "path_to_pgo_config"
 #define _QPS_PER_CONNECTION_  1
 #include "common.h"
+#include "FlowSim.h"
 #include "ns3/applications-module.h"
 #include "ns3/core-module.h"
 #include "ns3/error-model.h"
@@ -104,6 +105,41 @@ bool is_receive_finished(int src,int dst,AstraSim::ncclFlowTag flowTag){
   return false;
 }
 
+// PostSim optional flow transport; SimCCL and send/receive matching stay native.
+bool PostSimFlowSimEnabled() {
+  static const std::string backend = std::getenv("POSTSIM_NETWORK_BACKEND")
+      ? std::getenv("POSTSIM_NETWORK_BACKEND") : "flowsim";
+  if (backend != "ns3" && backend != "flowsim")
+    throw std::runtime_error("POSTSIM_NETWORK_BACKEND must be ns3 or flowsim");
+  return backend == "flowsim";
+}
+
+void notify_sender_sending_finished(int, int, uint64_t, AstraSim::ncclFlowTag);
+void notify_receiver_receive_data(int, int, uint64_t, AstraSim::ncclFlowTag);
+
+void SendPostSimFlow(int src, int dst, uint64_t bytes, AstraSim::ncclFlowTag tag) {
+  static_assert(_QPS_PER_CONNECTION_ == 1, "FlowSim submits one whole SimCCL flow");
+  static PostSimFlowSim transport(node_num, node_num - nvswitch_num - switch_num);
+  std::vector<PostSimFlowSim::LinkKey> route;
+  Ptr<Node> current = n.Get(src), destination = n.Get(dst);
+  while (current != destination) {
+    const auto& choices = nextHop[current][destination];
+    if (choices.size() != 1)
+      throw std::runtime_error("FlowSim requires a unique next hop; ECMP is not supported");
+    const Ptr<Node> next = choices.front();
+    const auto& link = nbr2if.at(current).at(next);
+    PostSimFlowSim::LinkKey key{current->GetId(), next->GetId()};
+    transport.AddLink(key, link.bw, link.delay);
+    route.push_back(key);
+    current = next;
+    if (route.size() >= n.GetN())
+      throw std::runtime_error("FlowSim route contains a cycle");
+  }
+  transport.Send(bytes, std::move(route),
+      [=]() { notify_sender_sending_finished(src, dst, bytes, tag); },
+      [=]() { notify_receiver_receive_data(src, dst, bytes, tag); });
+}
+
 void SendFlow(int src, int dst, uint64_t maxPacketCount,
               void (*msg_handler)(void *fun_arg), void *fun_arg, int tag, AstraSim::sim_request *request) {
   MockNcclLog*NcclLog = MockNcclLog::getInstance();
@@ -113,15 +149,6 @@ void SendFlow(int src, int dst, uint64_t maxPacketCount,
   uint64_t real_PacketCount = min(PacketCount,leftPacketCount);
   leftPacketCount-=real_PacketCount;
   uint32_t port = portNumber[src][dst]++; 
-    {
-      #ifdef NS3_MTP
-      MtpInterface::explicitCriticalSection cs;
-      #endif
-      sender_src_port_map[make_pair(port, make_pair(src, dst))] = request->flowTag;
-      #ifdef NS3_MTP
-      cs.ExitSection();
-      #endif
-    }
   int flow_id = request->flowTag.current_flow_id;
   bool nvls_on = request->flowTag.nvls_on;
   int pg = 3, dport = 100;
@@ -175,6 +202,23 @@ void SendFlow(int src, int dst, uint64_t maxPacketCount,
       exit(-1);
     }
   }
+  if (PostSimFlowSimEnabled()) {
+    if (nvls_on)
+      throw std::runtime_error("FlowSim does not model in-network NVLS reduction");
+    const auto flow_tag = request->flowTag;
+    Simulator::Schedule(NanoSeconds(send_lat),
+        &SendPostSimFlow, src, dst, real_PacketCount, flow_tag);
+    continue;
+  }
+    {
+      #ifdef NS3_MTP
+      MtpInterface::explicitCriticalSection cs;
+      #endif
+      sender_src_port_map[make_pair(port, make_pair(src, dst))] = request->flowTag;
+      #ifdef NS3_MTP
+      cs.ExitSection();
+      #endif
+    }
   flow_input.idx++;
   if(real_PacketCount == 0) real_PacketCount = 1;
     MockNcclLog* NcclLog = MockNcclLog::getInstance();
@@ -416,8 +460,12 @@ int main1(string network_topo,string network_conf) {
 
   if (!ReadConf(network_topo,network_conf))
     return -1;
+  if (PostSimFlowSimEnabled() && link_down_time > 0)
+    throw std::runtime_error("FlowSim does not model link failures");
   SetConfig();
-  SetupNetwork(qp_finish,send_finish);
+  SetupNetwork(qp_finish,send_finish, !PostSimFlowSimEnabled());
+  if (PostSimFlowSimEnabled() && (error_rate_per_link > 0 || topology_has_packet_loss))
+    throw std::runtime_error("FlowSim does not model packet loss");
 
 std::cout << "Running Simulation.\n";
   fflush(stdout);

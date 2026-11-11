@@ -1,11 +1,13 @@
 """Measured operator costs, with explicit, bounded shape scaling."""
 import json
+import heapq
 import math
+from collections import Counter
 from pathlib import Path
 import re
 
 from .hardware import GPUHardware
-from .operator_work import operator_work
+from .operator_work import operator_cost_reference, operator_work
 
 
 def _key(entry):
@@ -39,9 +41,11 @@ class OperatorCostTable:
         for raw in entries:
             entry = dict(raw)
             key = _key(entry)
+            empty_segments = key[0] in ("moe_chunk_sort", "vllm_moe_gemm_up", "vllm_moe_gemm_down")
             if (not hardware or not key[0] or key[1] not in ("bf16", "fp32", "int64", "uint8")
-                    or not key[2] or any(type(n) is not int or n < 1 for n in (*key[2], *key[3]))):
-                raise ValueError("Costs need hardware, kernel, dtype and positive integer dimensions")
+                    or not key[2] or any(type(n) is not int or n < 1 for n in key[2])
+                    or any(type(n) is not int or n < (0 if empty_segments else 1) for n in key[3])):
+                raise ValueError("Costs need positive dimensions; only MoE segment counts may contain zeros")
             if type(entry["duration_ns"]) is not int or entry["duration_ns"] < 1 or not entry["source"]:
                 raise ValueError("Costs need positive integer nanoseconds and a measurement source")
             scaling = entry.get("scaling", "none")
@@ -183,10 +187,13 @@ def _fit_per_call_cost(anchors):
 class PortableOperatorCosts:
     """Scale one baseline implementation by actual work and target GPU rates.
 
-    Families are exact kernel/dtype/compute-path matches. A separately supplied
-    work estimator lets serving modules share this calculation without treating
-    their fused implementations as training kernels. Unknown or single-size
-    families remain uncovered; the historical table is never a silent fallback.
+    The shared rule is T=n*t0+rho*max(F/compute_rate, bytes/bandwidth).
+    Most operator keys represent one launch; multi-call keys supply n.
+    Families retain kernel implementation identity. Supported precision changes
+    reuse measured efficiency as an explicit approximation, with actual bytes
+    and target arithmetic rates. Sparse families use marked whole-device-time
+    scaling when fixed cost cannot be identified. A separate work estimator
+    keeps serving implementations distinct; unknown kernels stay uncovered.
     """
     def __init__(self, table, *, baseline_hardware, target_hardware,
                  work_estimator=operator_work):
@@ -198,6 +205,7 @@ class PortableOperatorCosts:
             raise ValueError("Baseline table and baseline hardware differ")
         self.entries = table.entries
         self.families = {}
+        self.anchors_by_key = {}
         for key, entry in self.entries.items():
             try:
                 work = work_estimator(key)
@@ -207,11 +215,15 @@ class PortableOperatorCosts:
             # Legacy flat-count rows cannot identify the tensor-count effects
             # in newer multi-tensor descriptors, even with the same kernel name.
             family = key[:2] + (work.compute_path, len(work.features))
-            self.families.setdefault(family, []).append({
-                "key": key, "entry": entry, "work": work, "roofline_ns": ideal,
-            })
+            anchor = {"key": key, "entry": entry, "work": work, "roofline_ns": ideal}
+            self.families.setdefault(family, []).append(anchor)
+            self.anchors_by_key[key] = anchor
         self.fits = {}
+        self.feature_bounds, self.family_sources = {}, {}
         for family, anchors in self.families.items():
+            self.feature_bounds[family] = tuple((min(values), max(values))
+                for values in zip(*(a["work"].features for a in anchors)))
+            self.family_sources[family] = "; ".join(dict.fromkeys(a["entry"]["source"] for a in anchors))
             try:
                 if family[0] in ("gpu_cast_fp32_bf16", "gradient_accumulate") and family[3] == 2:
                     self.fits[family] = _fit_per_call_cost(anchors)
@@ -230,10 +242,19 @@ class PortableOperatorCosts:
         return cls(table, baseline_hardware=baseline_hardware, target_hardware=target_hardware,
                    work_estimator=work_estimator)
 
+    def _family(self, key, work):
+        family = key[:2] + (work.compute_path, len(work.features))
+        if family not in self.families:
+            reference = operator_cost_reference(key)
+            reference_work = self.work_estimator(reference)
+            family = reference[:2] + (reference_work.compute_path, len(reference_work.features))
+        return family
+
     def lookup(self, key):
         work = self.work_estimator(key)
         target_ideal = self.target_hardware.roofline_ns(work.flops, work.memory_bytes, work.compute_path)
-        family = key[:2] + (work.compute_path, len(work.features))
+        reference_ideal = self.baseline_hardware.roofline_ns(work.flops, work.memory_bytes, work.compute_path)
+        family = self._family(key, work)
         anchors = self.families.get(family, [])
         if not anchors:
             raise KeyError(f"No baseline implementation family: {family}")
@@ -246,32 +267,46 @@ class PortableOperatorCosts:
                     "approximate": False, "unseparated_fixed": False,
                     "scaling_method": "baseline_measurement"}
         fit = self.fits[family]
-        if isinstance(fit, str):
-            raise KeyError(f"Unsupported portable cost for {family}: {fit}")
-        extrapolated = any(target < min(a["work"].features[i] for a in anchors)
-                           or target > max(a["work"].features[i] for a in anchors)
-                           for i, target in enumerate(work.features))
+        extrapolated = any(target < lower or target > upper
+                           for target, (lower, upper) in zip(work.features, self.feature_bounds[family]))
         metadata = {"kind": "scaled", "scaled": True, "extrapolated": extrapolated,
                     "baseline_hardware": self.baseline_hardware.name, "target_hardware": self.target_hardware.name,
                     "compute_path": work.compute_path, "flops": work.flops, "memory_bytes": work.memory_bytes,
                     "roofline_ns": target_ideal}
+        precision_scaled = family[1] != key[1]
+        storage_scaled = key[0] in ("adamw", "init_optimizer_moments") and len(key[2]) in (4, 5)
+        approximate = precision_scaled or storage_scaled
+        if approximate:
+            metadata.update(baseline_dtype=family[1], precision_scaled=precision_scaled, storage_scaled=storage_scaled,
+                precision_assumption="Same measured kernel efficiency and fixed cost; target arithmetic rate and actual storage bytes")
+        def distance(anchor):
+            # Compare work on the same reference GPU. Shape proximity alone
+            # can otherwise make empty-work anchors neighbors of active work.
+            return (sum(math.log(target / base) ** 2
+                        for target, base in zip(work.features, anchor["work"].features))
+                    + math.log(reference_ideal / anchor["roofline_ns"]) ** 2)
+
+        if isinstance(fit, str):
+            anchor = min(anchors, key=distance)
+            return metadata | {
+                "duration_ns": max(1, round(anchor["entry"]["duration_ns"] * target_ideal / anchor["roofline_ns"])),
+                "source": anchor["entry"]["source"], "approximate": True, "unseparated_fixed": True,
+                "scaling_method": "unseparated_roofline_ratio", "unseparated_reason": fit,
+                "assumption": "Whole measured device time scales by roofline ratio; no fixed cost inferred",
+            }
         if isinstance(fit, dict):
             calls = key[2][1]
             fixed = calls * fit["per_call_ns"]
             return metadata | {"duration_ns": max(1, round(fixed + fit["rho"] * target_ideal)),
-                               "source": "; ".join(dict.fromkeys(a["entry"]["source"] for a in anchors)),
+                               "source": self.family_sources[family],
                                "approximate": False, "unseparated_fixed": False,
                                "scaling_method": "per_call_plus_roofline", "device_calls": calls,
                                "per_call_ns": fit["per_call_ns"], "fixed_ns": fixed, "rho": fit["rho"],
                                "baseline_fit_rmse_ns": fit["rmse_ns"],
                                "assumption": "per-call device fixed cost and data efficiency transfer; excludes CPU service"}
         fixed, residual = fit
-        def distance(anchor):
-            return sum(math.log(target / base) ** 2
-                       for target, base in zip(work.features, anchor["work"].features))
-
-        exact = next((anchor for anchor in anchors if anchor["key"] == key), None)
-        nearest = [exact] if exact is not None else sorted(anchors, key=distance)[:2]
+        exact = self.anchors_by_key.get(key)
+        nearest = [exact] if exact is not None else heapq.nsmallest(2, anchors, key=distance)
         distances = [distance(anchor) for anchor in nearest]
         if distances[0] == 0:
             # A known layout uses its own measurement. For an unseen layout,
@@ -281,23 +316,13 @@ class PortableOperatorCosts:
             weights = [1.0] * len(nearest)
         else:
             weights = [1 / d for d in distances]
-        if any(anchor["entry"]["duration_ns"] <= fixed for anchor in nearest):
-            # User-approved coarse treatment of short fixed-dominated points:
-            # scale the observed whole DEVICE time, explicitly without claiming
-            # that its fixed and hardware-dependent terms were separated.
-            ratio = sum(weight * anchor["entry"]["duration_ns"] / anchor["roofline_ns"]
-                        for anchor, weight in zip(nearest, weights)) / sum(weights)
-            return metadata | {"duration_ns": max(1, round(ratio * target_ideal)),
-                               "source": "; ".join(a["entry"]["source"] for a in nearest),
-                               "approximate": True, "unseparated_fixed": True,
-                               "scaling_method": "unseparated_roofline_ratio",
-                               "baseline_fit_rmse_ns": residual,
-                               "assumption": "whole measured device time scales with roofline ratio; fixed cost unresolved"}
-        rho = sum(weight * (anchor["entry"]["duration_ns"] - fixed) / anchor["roofline_ns"]
+        # A fixed-dominated anchor has no identifiable variable remainder;
+        # scaling its whole duration would turn launch cost into throughput.
+        rho = sum(weight * max(0.0, anchor["entry"]["duration_ns"] - fixed) / anchor["roofline_ns"]
                   for anchor, weight in zip(nearest, weights)) / sum(weights)
         return metadata | {"duration_ns": max(1, round(fixed + rho * target_ideal)),
                 "source": "; ".join(a["entry"]["source"] for a in nearest),
-                "approximate": False, "unseparated_fixed": False,
+                "approximate": approximate, "unseparated_fixed": False,
                 "scaling_method": "fixed_plus_roofline", "fixed_ns": fixed, "rho": rho,
                 "baseline_fit_rmse_ns": residual,
                 "assumption": "baseline implementation efficiency and fixed device cost transfer"}
@@ -317,3 +342,50 @@ class PortableOperatorCosts:
                 missing.append(row | {"kind": "unsupported", "reason": str(error)})
         return {"hardware": self.hardware, "baseline_hardware": self.baseline_hardware.name,
                 "covered": covered, "missing": missing}
+
+
+def validate_estimate_rates(rates):
+    if (any(not math.isfinite(rates[key]) or not 0 < rates[key] <= 1
+            for key in ("compute_efficiency", "memory_efficiency"))
+            or not math.isfinite(rates["device_launch_ns"]) or rates["device_launch_ns"] < 0):
+        raise ValueError("Estimated efficiencies must be in (0,1] and device launch cost nonnegative")
+
+
+class EstimatedOperatorCosts(PortableOperatorCosts):
+    """An explicitly selected catalog may provide named, unmeasured families.
+
+    Existing measured families retain their normal lookup and failure behavior.
+    Estimates never become measurement anchors or silently cover unknown work.
+    """
+    def __init__(self, *args, estimates, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.estimates = estimates
+        validate_estimate_rates(estimates["rates"])
+        for rule in estimates["families"].values():
+            validate_estimate_rates(estimates["rates"] | rule.get("rates", {}))
+            if type(rule["device_launches"]) is not int or rule["device_launches"] < 1:
+                raise ValueError("Estimated operator families need a positive device launch count")
+        self.estimated_counts = Counter()
+        self.software += "; explicitly enabled structural estimates: " + estimates["source"]
+
+    def lookup(self, key):
+        work = self.work_estimator(key)
+        family = self._family(key, work)
+        if family in self.families:
+            return super().lookup(key)
+        rule = self.estimates["families"].get(key[0])
+        reference = operator_cost_reference(key)
+        if rule is None or not ({key[1], reference[1]} & set(rule["dtypes"])):
+            raise KeyError(f"No measured or explicitly estimated implementation family: {family}")
+        rates = self.estimates["rates"] | rule.get("rates", {})
+        compute = work.flops / (self.target_hardware.compute_flops_per_s[work.compute_path] * rates["compute_efficiency"]) * 1e9
+        memory = work.memory_bytes / (self.target_hardware.memory_bandwidth_bytes_per_s * rates["memory_efficiency"]) * 1e9
+        duration = round(max(compute, memory) + rule["device_launches"] * rates["device_launch_ns"])
+        self.estimated_counts[key[0]] += 1
+        return {"duration_ns": max(1, duration), "kind": "estimated", "source": self.estimates["source"],
+                "scaled": True, "extrapolated": True, "approximate": True, "unseparated_fixed": False,
+                "scaling_method": "explicit_structural_roofline", "flops": work.flops,
+                "memory_bytes": work.memory_bytes, "compute_path": work.compute_path,
+                "precision_scaled": key[1] not in rule["dtypes"],
+                "estimate_parameters": rates | {"device_launches": rule["device_launches"]},
+                "assumption": "Engineering efficiency and launch estimates; not measured or accuracy validated"}

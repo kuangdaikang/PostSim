@@ -32,6 +32,7 @@
 model_types:
   - qwen3       # dense checkpoints (Qwen3-8B / 14B / 32B / ...)
   - qwen3_moe   # MoE checkpoints (Qwen3-30B-A3B / 235B-A22B / ...)
+  - qwen3_vl_text # Qwen3-VL language backbone; vision and DeepStack are explicit trace inputs
 
 
 blocks:
@@ -93,6 +94,15 @@ catalog:
       within: [Qwen3ForCausalLM, Qwen3MoeForCausalLM]
       tp_stable: true
   per_sequence:
+    last_token_pool:
+      vllm: LastPool
+      tp_stable: true
+    pool_cast:
+      vllm: SequencePoolerHead
+      tp_stable: true
+    score_head:
+      vllm: ReplicatedLinear
+      tp_stable: true
     lm_head:
       vllm: LogitsProcessor
     sampler:

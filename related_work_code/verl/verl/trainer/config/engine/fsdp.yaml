@@ -1,6 +1,9 @@
 # Target class for this configuration
 _target_: verl.workers.config.FSDPEngineConfig
 
+# Freeze the Qwen3-VL visual backbone and projection before FSDP wrapping.
+freeze_vision_tower: false
+
 # policy for wrapping the model
 wrap_policy:
 

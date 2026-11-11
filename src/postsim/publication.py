@@ -1,6 +1,5 @@
 """Colocated FSDP2 -> vLLM publication and coarse level-2 sleep residency."""
 import math
-import json
 
 from .contracts import ExecutionPlan, NodeState, Operation
 from .errors import CoverageMissing, Unsupported
@@ -13,7 +12,8 @@ class TransitionCosts:
     None is the explicit zero-cost ablation used by structural fixtures. A
     supplied mapping must cover every boundary; missing entries never mean zero.
     """
-    phases = ("sleep", "actor_cache_release", "wake_weights", "wake_kv")
+    phases = ("sleep", "actor_cache_release", "wake_weights", "wake_kv",
+              "publication_bucket_prepare", "publication_ipc_dispatch", "publication_cleanup")
 
     def __init__(self, durations=None, provenance="transition costs omitted"):
         self.durations = dict.fromkeys(self.phases, 0) if durations is None else dict(durations)
@@ -24,41 +24,33 @@ class TransitionCosts:
                 raise ValueError("Transition costs must be nonnegative integer nanoseconds")
         self.provenance = provenance
 
-    @classmethod
-    def from_path(cls, path, *, source, generation, hardware):
-        profile = json.loads(path.read_text())
-        expected = {"hardware": hardware, "parameters": source["model"]["parameters"],
-                    "ranks": source["ranks"], "bucket_bytes": source["publication"]["bucket_bytes"],
-                    "gradient_checkpointing": source["settings"]["gradient_checkpointing"],
-                    **{k: generation[k] for k in ("max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization")},
-                    "microbatch_samples": sorted({len(b["sample_ids"]) for step in source["steps"]
-                                                  for rank in step["ranks"] for b in rank["micro_batches"]}),
-                    "rank_samples": sorted({len(rank["sample_ids"]) for step in source["steps"]
-                                            for rank in step["ranks"]})}
-        if profile["scope"] != expected:
-            raise CoverageMissing("Transition profile does not cover this model, layout or batching configuration")
-        return cls(profile["duration_ns"], profile["source"])
-
     def __getitem__(self, phase):
         return self.durations[phase]
 
 
 class RolloutResidency:
-    def __init__(self, ranks, weight_bytes, kv_pool_bytes):
+    def __init__(self, ranks, weight_bytes, kv_pool_bytes, static_buffer_bytes=0):
         self.ranks = tuple(ranks)
         self.weight_bytes, self.kv_pool_bytes = weight_bytes, kv_pool_bytes
         if self.ranks != tuple(range(len(self.ranks))) or not self.ranks:
             raise ValueError("Rollout residency needs contiguous GPU ranks")
         if any(type(n) is not int or n < 1 for n in (weight_bytes, kv_pool_bytes)):
             raise ValueError("Weights and fixed KV pool need positive byte sizes")
+        if type(static_buffer_bytes) is not int or static_buffer_bytes < 0:
+            raise ValueError("Static rollout buffers need nonnegative byte sizes")
+        self.static_buffer_bytes = static_buffer_bytes
         self.weight_views = (("rollout_weights",) if len(self.ranks) == 1 else
                              tuple(f"rollout_weights:r{r}" for r in self.ranks))
         self.kv_views = tuple(f"rollout_kv:r{r}" for r in self.ranks)
+        self.static_views = tuple(f"rollout_static:r{r}" for r in self.ranks) if static_buffer_bytes else ()
 
     def wake_state(self, rank, owner, *, weights=False, kv=False):
         memory, bindings = [], []
-        for enabled, view, size in ((weights, self.weight_views[rank], self.weight_bytes),
-                                     (kv, self.kv_views[rank], self.kv_pool_bytes)):
+        entries = [(weights, self.weight_views[rank], self.weight_bytes),
+                   (kv, self.kv_views[rank], self.kv_pool_bytes)]
+        if self.static_views:
+            entries.append((weights, self.static_views[rank], self.static_buffer_bytes))
+        for enabled, view, size in entries:
             if enabled:
                 allocation = f"{owner}:{view}"
                 memory.append((allocation, f"gpu:{rank}", size))
@@ -68,7 +60,8 @@ class RolloutResidency:
     def initial_allocations(self):
         return tuple({"id": view, "device": f"gpu:{rank}", "bytes": size, "views": [view]}
                      for rank in self.ranks for view, size in (
-                         (self.weight_views[rank], self.weight_bytes), (self.kv_views[rank], self.kv_pool_bytes)))
+                         (self.weight_views[rank], self.weight_bytes), (self.kv_views[rank], self.kv_pool_bytes),
+                         *(((self.static_views[rank], self.static_buffer_bytes),) if self.static_views else ())))
 
 
 class RolloutSleepModel:
@@ -82,7 +75,8 @@ class RolloutSleepModel:
             raise Unsupported("RolloutSleepModel implements level-2 sleep only")
         operations = []
         for rank in self.residency.ranks:
-            views = self.residency.weight_views[rank], self.residency.kv_views[rank]
+            views = (self.residency.weight_views[rank], self.residency.kv_views[rank],
+                     *((self.residency.static_views[rank],) if self.residency.static_views else ()))
             state = NodeState(write_views=views, required_devices=tuple((v, f"gpu:{rank}") for v in views),
                               released_views=views)
             operations.append(Operation(f"{command.command_id}:r{rank}", "host", rank,
@@ -90,14 +84,35 @@ class RolloutSleepModel:
         return (ExecutionPlan(command, tuple(operations), (), (), (), self.transitions.provenance),)
 
 
+def qwen3_visual_tp_axis(name):
+    """HF visual weights -> native vLLM/Bridge TP partition dimension.
+
+    Packed QKV takes each Q/K/V head slice along dimension 0. This
+    function describes the partition's shape, not a contiguous QKV copy.
+    """
+    if not name.startswith("model.visual."):
+        raise Unsupported(f"Not a Qwen3-VL visual parameter: {name}")
+    relative = name.removeprefix("model.visual.")
+    if ".attn.qkv." in name or ".linear_fc1." in name:
+        return 0
+    if name.endswith((".attn.proj.weight", ".linear_fc2.weight")):
+        return 1
+    if (relative in ("patch_embed.proj.weight", "patch_embed.proj.bias", "pos_embed.weight")
+            or any(f".{norm}." in name for norm in ("norm", "norm1", "norm2"))
+            or name.endswith((".attn.proj.bias", ".linear_fc2.bias"))):
+        return None
+    raise Unsupported(f"No Qwen3-VL visual TP weight rule for {name}")
+
+
 class Qwen3TPWeightLayout:
-    """Qwen/Llama dense weights: column/row shards, replicated norms, padded vocabulary."""
+    """Dense decoder and frozen Qwen3-VL visual weight publication."""
     def __init__(self, source, tp):
         model = source["model"]
         if model.get("tie_word_embeddings", False):
             raise Unsupported("Tied embeddings require shared weight publication and storage rules")
-        if (tp != source["ranks"] or model["attention_heads"] % tp or model["kv_heads"] % tp):
-            raise Unsupported("Publication currently uses one colocated TP group, without KV-head replication")
+        if (type(tp) is not int or tp < 1 or source["ranks"] % tp
+                or model["attention_heads"] % tp or model["kv_heads"] % tp):
+            raise Unsupported("Publication requires complete colocated TP replicas, without KV-head replication")
         self.tensors = {t["name"]: t | {"unit": u["name"]} for u in model["units"] for t in u["tensors"]}
         try:
             self.order = tuple(model["parameter_order"])
@@ -109,9 +124,19 @@ class Qwen3TPWeightLayout:
         if padded_vocab % tp:
             raise Unsupported("Vocabulary padding must divide across TP ranks")
         self.target_numel, self.storage_numel = {}, {}
+        vision = model.get("vision_config")
+        if vision and vision["num_heads"] % tp:
+            raise Unsupported("Visual attention heads must divide rollout TP")
         for name, tensor in self.tensors.items():
             count = math.prod(tensor["shape"])
-            if name in ("model.embed_tokens.weight", "lm_head.weight"):
+            if name.startswith("model.visual."):
+                if not vision:
+                    raise CoverageMissing("Visual publication requires its actual model configuration")
+                axis = qwen3_visual_tp_axis(name)
+                if axis is not None and tensor["shape"][axis] % tp:
+                    raise Unsupported(f"Visual parameter dimension must divide rollout TP: {name}")
+                self.target_numel[name] = self.storage_numel[name] = count if axis is None else count // tp
+            elif name in ("model.embed_tokens.weight", "lm_head.weight"):
                 self.target_numel[name] = count // tp
                 self.storage_numel[name] = padded_vocab * model["hidden_size"] // tp
             elif any(f".{part}.weight" in name for part in (
@@ -127,12 +152,14 @@ class Qwen3TPWeightLayout:
 class FSDP2PublicationModel:
     """Native FP32 AllGather, bucket packing and local IPC TP loading.
 
-    Each rank serializes its publication work. The IPC receiver aliases the
-    sender buffer on that GPU; loading casts the selected TP slice to BF16.
-    Major cache-release/wake barriers use separate host costs. A final native
-    barrier precedes KV wake; small IPC bookkeeping remains aggregated/omitted.
+    Each rank serializes GPU publication work while CPU submissions can run ahead.
+    The IPC receiver aliases the sender buffer on that GPU; loading casts
+    the selected TP slice to BF16.
+    Cache release, bucket/IPC management and wake use separate host costs at
+    their actual transaction boundaries. A final native barrier precedes KV wake.
     """
-    def __init__(self, source, costs, cost_provenance, *, residency, transition_costs=None):
+    def __init__(self, source, costs, cost_provenance, *, residency, transition_costs=None,
+                 operator_submit_ns=0):
         try:
             config = source["publication"]
         except KeyError as exc:
@@ -146,6 +173,9 @@ class FSDP2PublicationModel:
             raise ValueError("Rollout residency must match the same model and TP weight layout")
         self.source, self.costs, self.cost_provenance = source, costs, cost_provenance
         self.transitions = transition_costs or TransitionCosts()
+        if type(operator_submit_ns) is not int or operator_submit_ns < 0:
+            raise ValueError("Publication submission cost must be nonnegative integer nanoseconds")
+        self.operator_submit_ns = operator_submit_ns
         self.layout, self.residency = FSDP2StorageLayout(source), residency
         self.bucket_bytes = config["bucket_bytes"]
         if type(self.bucket_bytes) is not int or self.bucket_bytes < 4:
@@ -167,36 +197,61 @@ class FSDP2PublicationModel:
         operations = []
         for rank in self.residency.ranks:
             prefix, device = f"{command.command_id}/r{rank}", f"gpu:{rank}"
-            tail, pending, offset, flush_index = None, [], 0, 0
+            tail, host_tail, pending, offset, flush_index = None, None, [], 0, 0
             bucket, weight = prefix + ":bucket", self.residency.weight_views[rank]
 
             def node(name, duration=0, *, kind="compute", count=0, state=None):
-                nonlocal tail
+                nonlocal tail, host_tail
                 identifier = f"{prefix}/{name}"
-                operations.append(Operation(identifier, kind, rank, duration, (tail,) if tail else (),
+                parents = tuple(dict.fromkeys(p for p in (tail, host_tail) if p))
+                operations.append(Operation(identifier, kind, rank, duration, parents,
                                             communication_bytes=count, state=state))
                 tail = identifier
+                if kind == "host":
+                    host_tail = identifier
+
+            def submit(name, count=1):
+                nonlocal host_tail
+                identifier = f"{prefix}/{name}"
+                operations.append(Operation(identifier, "host", rank, count * self.operator_submit_ns,
+                                            (host_tail,) if host_tail else (), state=NodeState()))
+                host_tail = identifier
 
             def load(names, view, *, release=False):
-                nonlocal flush_index
+                nonlocal flush_index, host_tail
                 count = sum(self.tp.target_numel[name] for name in names)
+                # Metadata/IPC setup follows ready packed weights; receiver GPU
+                # loading and its completion wait remain in the existing chain.
+                node(f"ipc_dispatch{flush_index}", self.transitions["publication_ipc_dispatch"], kind="host")
+                # One receiver control submission per parameter; retain the
+                # existing aggregate GPU copy instead of adding per-tensor kernels.
+                submit(f"receiver_prepare{flush_index}", len(names))
                 writes = (weight, view) if release else (weight,)
                 reads = () if release else (view,)
                 state = NodeState(read_views=reads, write_views=writes,
                                   required_devices=tuple((v, device) for v in (*reads, *writes)),
                                   released_views=(view,) if release else ())
                 node(f"load{flush_index}", self._cost("vllm_ipc_load_fp32_bf16", count), state=state)
+                # The sender's synchronous ACK wait prevents it from submitting
+                # the next tensor until the receiver has consumed this payload.
+                host_tail = tail
                 flush_index += 1
 
             node("actor_cache_release", self.transitions["actor_cache_release"], kind="host")
             node("wake_weights", self.transitions["wake_weights"], kind="host",
                  state=self.residency.wake_state(rank, prefix, weights=True))
-            node("allocate_bucket", state=NodeState(memory=((bucket, device, self.bucket_bytes),),
-                                                     completed_bindings=((bucket, bucket),)))
+            if rank % self.source["publication"]["tensor_parallel_size"] == 0:
+                node("start_receiver_rpc", self.transitions["publication_ipc_dispatch"], kind="host")
+            node("allocate_bucket", self.transitions["publication_bucket_prepare"], kind="host",
+                 state=NodeState(memory=((bucket, device, self.bucket_bytes),),
+                                 completed_bindings=((bucket, bucket),)))
             for index, name in enumerate(self.tp.order):
                 tensor = self.tp.tensors[name]
                 count, full = math.prod(tensor["shape"]), f"{prefix}:full{index}"
                 source_view = self.layout.view(rank, "parameter", name)
+                # full_tensor() waits on CUDA streams, not the CPU. Only IPC
+                # flush/ACK boundaries gate later host submissions on GPU work.
+                submit(f"gather_submit{index}")
                 if len(self.residency.ranks) > 1:
                     state = NodeState(memory=((full, device, count * 4),), read_views=(source_view,),
                                       required_devices=((source_view, device),), completed_bindings=((full, full),))
@@ -213,18 +268,32 @@ class FSDP2PublicationModel:
                 else:
                     state = NodeState(write_views=(bucket, full),
                                       required_devices=((bucket, device), (full, device)), released_views=(full,))
+                    submit(f"pack_submit{index}")
                     node(f"pack{index}", self._cost("weight_bucket_pack_fp32", count), state=state)
                     pending.append(name)
                     offset += count * 4
             if pending:
                 load(pending, bucket)
-            node("release_bucket", state=NodeState(write_views=(bucket,), released_views=(bucket,)))
+            else:
+                # A final direct-send tensor still needs the sender's empty
+                # is_last message; it carries no receiver tensor/GPU work.
+                node("final_empty_dispatch", self.transitions["publication_ipc_dispatch"], kind="host")
+            node("release_bucket", self.transitions["publication_cleanup"], kind="host",
+                 state=NodeState(write_views=(bucket,), released_views=(bucket,)))
+            if rank % self.source["publication"]["tensor_parallel_size"] == 0:
+                # The receiver future adds a dependency, not a second service.
+                # Its cross-rank join is approximated by the existing final
+                # barrier; no extra collective or RPC-wait constant is inserted.
+                node("clear_kv_rpc", self.transitions["publication_ipc_dispatch"], kind="host")
+                node("set_global_steps_rpc", self.transitions["publication_ipc_dispatch"], kind="host")
             if len(self.residency.ranks) > 1:
                 node("barrier", kind="all_reduce", count=4)
             node("wake_kv", self.transitions["wake_kv"], kind="host",
                  state=self.residency.wake_state(rank, prefix, kv=True))
         return (ExecutionPlan(command, tuple(operations), (), (), (),
-                              self.cost_provenance + "; " + self.transitions.provenance),)
+                              self.cost_provenance + "; " + self.transitions.provenance
+                              + f"; publication host submission={self.operator_submit_ns} ns per parameter action; "
+                              "receiver cross-rank completion uses the existing final-barrier approximation"),)
 
 
 def publication_cost_keys(source):

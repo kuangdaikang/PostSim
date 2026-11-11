@@ -15,6 +15,19 @@ using namespace NetworkAnalyticalCongestionUnaware;
 std::shared_ptr<Topology> CongestionUnawareNetworkApi::topology;
 std::map<ComType, std::shared_ptr<Topology>>
     CongestionUnawareNetworkApi::collective_topologies;
+std::shared_ptr<PhysicalNetwork> CongestionUnawareNetworkApi::physical_network;
+
+void CongestionUnawareNetworkApi::set_physical_network(
+    std::shared_ptr<PhysicalNetwork> network) {
+    physical_network = std::move(network);
+}
+
+double CongestionUnawareNetworkApi::get_BW_at_dimension(const int dim) {
+    if (physical_network) {
+        throw std::invalid_argument("Physical network does not support dimension-bandwidth scheduling");
+    }
+    return CommonNetworkApi::get_BW_at_dimension(dim);
+}
 
 void CongestionUnawareNetworkApi::set_collective_topology(
     const ComType collective, std::shared_ptr<Topology> topology_ptr) {
@@ -34,6 +47,7 @@ void CongestionUnawareNetworkApi::set_topology(
     // move topology
     CongestionUnawareNetworkApi::topology = std::move(topology_ptr);
     collective_topologies.clear();
+    physical_network.reset();
 
     // set topology-related values
     CongestionUnawareNetworkApi::dims_count =
@@ -90,7 +104,10 @@ int CongestionUnawareNetworkApi::sim_send(void* const buffer,
             selected_topology = selected->second;
         }
     }
-    const auto send_delay_ns = selected_topology->send(src, dst, count);
+    const auto send_delay_ns = physical_network
+        ? physical_network->send(src, dst, count,
+                                 request ? request->logical_collective : ComType::None)
+        : selected_topology->send(src, dst, count);
     const auto send_delay = static_cast<double>(send_delay_ns);
     const auto delta = timespec_t({NS, send_delay});
 

@@ -120,6 +120,8 @@ namespace MockNccl {
    public:
     MockNcclGroup(){}
     MockNcclGroup(int _ngpus,int _gpus_per_nodes, int _TP_size,int _DP_size,int _PP_size,int _EP_size,int _DP_EP_size,std::vector<int>_NVSwitch,GPUType _gpu_type);
+    MockNcclGroup(int group_id, GroupType type, const std::vector<int>& members,
+                  int gpus_per_node, const std::vector<int>& switches, GPUType gpu_type);
     ~MockNcclGroup(){};
 
     std::map<std::pair<int,GroupType>,int> GroupIndex;
@@ -130,19 +132,21 @@ namespace MockNccl {
     std::map<int,TreeChannels> Alltreechannels;
     std::map<int,TreeChannels> AllNVLSchannels;
 
-    int g_flow_id;
+    static int g_flow_id;
     GPUType gpu_type;
     std::map<std::string,int> FlowName2nums;
     std::map<std::string ,std::map<int,std::shared_ptr<FlowModels> >> flow_models; 
+    std::map<int, std::vector<std::vector<uint64_t>>> postsim_peer_bytes;
     std::map<std::string ,struct ncclInfo*> nccl_infos;  
-    bool detailed_dump_header_written = false;
+    static bool detailed_dump_header_written;
     std::shared_ptr<void> getFlowModels(GroupType type , int rank, AstraSim::ComType op,uint64_t data_size,int layer_num,State loopstate);
    private:
     void dumpDetailedFlowModels(const std::string& coll_name, AstraSim::ComType op, uint64_t data_size, const std::map<int,std::shared_ptr<FlowModels>>& rank2flows, const struct ncclInfo* info);
     std::map<int,std::shared_ptr<FlowModels>> genFlowModels(GroupType type , int rank, AstraSim::ComType op,uint64_t data_size);
     std::map<int,std::shared_ptr<FlowModels>> genPATFlowModels(GroupType type, int rank, AstraSim::ComType op, uint64_t data_size);
     std::map<int,std::shared_ptr<FlowModels>> genReduceScatterFlowModels(GroupType type , int rank, uint64_t data_size);
-    std::map<int,std::shared_ptr<FlowModels>> genAlltoAllFlowModels(GroupType type, int rank, uint64_t data_size);
+    std::map<int,std::shared_ptr<FlowModels>> genAlltoAllFlowModels(GroupType type, int rank, uint64_t data_size,
+        const std::vector<std::vector<uint64_t>>& peer_bytes = {});
     std::map<int,std::shared_ptr<FlowModels>> genBroadcastFlowModels(GroupType type, int rank, uint64_t data_size);
     std::map<int,std::shared_ptr<FlowModels>> genAllReduceFlowModels(GroupType type , int rank,uint64_t data_size);
     std::map<int,std::shared_ptr<FlowModels>> genAllReduceRingFlowModels(GroupType type , int rank,uint64_t data_size);

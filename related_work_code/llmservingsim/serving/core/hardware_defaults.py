@@ -243,12 +243,30 @@ def apply_hardware_defaults(cluster_config: dict, logger=None) -> dict:
                         "(inherited from hardware.yaml, %s)",
                         operation, field, value, hw, source)
             cluster_config["collective_links"] = links
+            scope = _defaults_for(hw).get("collective_scope")
+            if scope is not None:
+                cluster_config["collective_scope"] = deepcopy(scope)
+
+    # Endpoint service is a system parameter, separate from link propagation.
+    # Hardware without an entry retains the native system template's value.
+    if cluster_config.get("endpoint_delay_ns") is None and len(labels) == 1:
+        hw = next(iter(labels))
+        got = _entry(_defaults_for(hw), "endpoint_delay_ns")
+        if got is not None:
+            cluster_config["endpoint_delay_ns"], src = got
+            say("endpoint_delay_ns = %s for %s (inherited from hardware.yaml, %s)",
+                cluster_config["endpoint_delay_ns"], hw, src)
 
     # --- cluster-level link ---------------------------------------------
+    # A physical graph owns its link weights. Uniform defaults are optional
+    # there, retained only when available to check an existing calibrated fit.
+    physical_links = cluster_config.get("physical_network") is not None
     for key in ("link_bw", "link_latency"):
         if cluster_config.get(key) is not None:
             continue
         if len(labels) != 1:
+            if physical_links:
+                continue
             raise KeyError(
                 f"{key!r} is not in the cluster config and cannot be "
                 f"inherited: the cluster mixes hardware {sorted(labels)}, so "
@@ -259,6 +277,8 @@ def apply_hardware_defaults(cluster_config: dict, logger=None) -> dict:
         hw = next(iter(labels))
         got = _entry(_defaults_for(hw), key)
         if got is None:
+            if physical_links:
+                continue
             doc = load_hardware_yaml(hw)
             why = "no hardware.yaml has been written"
             if doc:

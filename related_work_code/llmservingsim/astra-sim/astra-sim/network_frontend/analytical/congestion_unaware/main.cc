@@ -107,6 +107,13 @@ int main(int argc, char* argv[]) {
     // reductions are unchanged. Operation-specific links support Ring only.
     const auto network_yaml = YAML::LoadFile(network_configuration);
     const auto overrides = network_yaml["collective_networks"];
+    if (const auto physical = network_yaml["physical_network"]) {
+        if (overrides) {
+            throw std::invalid_argument("physical_network uses per-link collective_overrides, not collective_networks");
+        }
+        CongestionUnawareNetworkApi::set_physical_network(
+            std::make_shared<PhysicalNetwork>(physical, npus_count));
+    }
     if (overrides) {
         if (!overrides.IsMap()) {
             throw std::invalid_argument("collective_networks must be a map");
@@ -349,7 +356,9 @@ int main(int argc, char* argv[]) {
 
     // A phase is injected atomically after all ranks finish. Loading ranks
     // through separate handshakes would advance time between their launches.
+    bool phase_loaded = false;
     auto load_phase = [&](const std::string& prefix) {
+      phase_loaded = true;
       for (int sid = 0; sid < npus_count; ++sid) {
         if (!systems[sid]->workload->is_finished ||
             !systems[sid]->workload->pending_workloads.empty()) {
@@ -373,12 +382,17 @@ int main(int argc, char* argv[]) {
         event_queue->proceed();
       }
       else {
-        event_queue->add_current_time();
+        // A zero-duration injected phase is ready at this same tick.
+        // Poll it before introducing the normal idle-time quantum.
+        if (!phase_loaded) {
+          event_queue->add_current_time();
+        }
         // Nothing is in flight, so no report can arrive to lift the
         // suppression; the 1 ms quantum is the only thing that moves.
         clear_suppression();
       }
 
+      phase_loaded = false;
       for (std::size_t idx = 0; idx < end_npu_ids.size(); ++idx) {
         int npu_id = end_npu_ids[idx];
         // Only proceed if the workload has finished its iteration

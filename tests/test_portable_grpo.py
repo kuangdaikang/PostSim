@@ -4,15 +4,16 @@ import contextlib
 import io
 import json
 import math
+import os
 from pathlib import Path
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from postsim.cli import main
-from postsim.grpo import CPU_VMM_PRESETS_NS
-from test_policy import add_forwards
-from test_publication import publication_source
-from test_simai_simulation import ASTRA, BINARY, ROOT, SERVING, inputs
+from fixtures import CONTROL_PRESETS_NS
+from fixtures import ASTRA, BINARY, ROOT, add_forwards, publication_source
 
 
 def synthetic_llama_source():
@@ -38,13 +39,16 @@ def synthetic_llama_source():
                 shape = (hidden, intermediate)
             else:
                 shape = (hidden,)
-            tensors.append(dict(name=name, shape=shape, shard_shape=(shape[0] // 2, *shape[1:])))
+            tensors.append(dict(name=name, shape=shape, shard_shape=(shape[0] // 2, *shape[1:]),
+                                local_shapes=[(shape[0] // 2, *shape[1:])] * 2))
         unit.update(tensors=tensors, parameters=len(tensors), numel=sum(math.prod(t["shape"]) for t in tensors))
         unit["shard_numel"] = unit["numel"] // 2
+        unit["local_numel"] = [unit["shard_numel"]] * 2
     source["model"].update(model_type="llama", qk_norm=False, tie_word_embeddings=False,
         hidden_size=hidden, intermediate_size=intermediate, vocab_size=vocab,
         attention_heads=heads, kv_heads=kv_heads, head_dim=dim,
         parameters=sum(unit["numel"] for unit in source["model"]["units"]))
+    source["model"]["head"]["out_features"] = vocab
     source["model"]["parameter_order"] = [name for name in source["model"]["parameter_order"]
                                           if not name.endswith(("q_norm.weight", "k_norm.weight"))]
     source["publication"]["bucket_bytes"] = 128 * 1024
@@ -54,28 +58,31 @@ def synthetic_llama_source():
 @unittest.skipUnless(BINARY.is_file() and ASTRA.is_file() and importlib.util.find_spec("chakra"),
                      "Requires native SimAI, serving ASTRA and Chakra")
 class PortableGRPOTests(unittest.TestCase):
-    def test_existing_h200_baselines_execute_complete_a100_llama_without_target_profile(self):
+    def test_existing_h200_baselines_execute_complete_a100_llama_without_target_operator_profile(self):
+        for network in ("ns3", "flowsim"):
+            with self.subTest(network=network):
+                self._check_complete_grpo(network)
+
+    def _check_complete_grpo(self, network):
+        import yaml
+
+        sys.path.insert(0, str(ROOT / "related_work_code/llmservingsim"))
+        try:
+            from serving.core import hardware_defaults
+        finally:
+            sys.path.pop(0)
         source = synthetic_llama_source()
         model = source["model"]
         profile = ROOT / "profiles"
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
-            inputs(directory, ranks=2)
-            # Virtual fabric, with an A100 SimCCL preset. Both adapters describe
-            # a 40 GB/s path: two 25 ns switch links versus one 50 ns abstraction.
-            topology = directory / "topology.txt"
-            topology.write_text(topology.read_text().replace(" H100\n", " A100\n").replace("2880Gbps", "320Gbps"))
-            (directory / "source.json").write_text(json.dumps(source))
             samples = [{"sample_id": sample, "group_id": f"g{rank['rank']}", "prompt_tokens": 4,
-                        "output_tokens": batch["tokens"] - 4, "reward": micro}
+                        "output_tokens": batch["tokens"] - 4}
                        for rank in source["steps"][0]["ranks"] for micro, batch in enumerate(rank["micro_batches"])
                        for sample in batch["sample_ids"]]
             workload = {"rounds": [{"samples": samples,
                         "training": {"epochs": [[[sample["sample_id"] for sample in samples]]]}}]}
-            (directory / "workload.json").write_text(json.dumps(workload))
             model_name = "postsim-test/synthetic-llama-1layer"
-            config_path = directory / "models" / (model_name + ".json")
-            config_path.parent.mkdir(parents=True)
             hf_config = {"model_type": "llama", "architectures": ["LlamaForCausalLM"],
                          "hidden_size": model["hidden_size"], "intermediate_size": model["intermediate_size"],
                          "num_hidden_layers": model["layers"], "num_attention_heads": model["attention_heads"],
@@ -83,53 +90,96 @@ class PortableGRPOTests(unittest.TestCase):
                          "vocab_size": model["vocab_size"], "tie_word_embeddings": False,
                          "hidden_act": "silu", "torch_dtype": "bfloat16", "max_position_embeddings": 4096,
                          "attention_bias": False, "mlp_bias": False, "attention_dropout": 0.0}
-            config_path.write_text(json.dumps(hf_config))
-            cluster = {"num_nodes": 1, "link_bw": 40e9 / 2**30, "link_latency": 50,
-                       "nodes": [{"num_instances": 1,
-                                  "cpu_mem": {"mem_size": 16, "mem_bw": 64, "mem_latency": 0},
-                                  "instances": [{"model_name": model_name, "hardware": "A100-portable-example",
-                                      "compute_capability": 8.0, "cudagraph": {"mode": "NONE"},
-                                      "num_npus": 2, "tp_size": 2, "pd_type": None,
-                                      "npu_mem": {"mem_size": 80, "mem_bw": 2039, "mem_latency": 0}}]}]}
-            (directory / "cluster.json").write_text(json.dumps(cluster))
-            config = {"scope": "Existing H200 baselines scaled to A100; synthetic one-layer Llama CPU integration",
-                      "backend": {"repository": str(SERVING)},
-                      "training_backend": {"binary": str(BINARY), "topology": "topology.txt",
-                                           "network_config": "network.conf"},
-                      "role_models": {"kind": "fsdp2", "source": "source.json", "cost_table": str(profile / "compute/h200_nvl/operators.json")},
-                      "generation": {"cluster_config": "cluster.json", "model_config_root": "models",
-                                     "max_num_seqs": 4, "max_num_batched_tokens": 32,
-                                     "gpu_memory_utilization": 0.0001},
-                      "portable_costs": {
-                          "baseline_hardware": str(ROOT / "profiles/hardware/h200_nvl.json"),
-                          "target_hardware": str(ROOT / "profiles/hardware/a100_sxm_80gb.json"),
-                          "serving_profile": str(profile / "generation/h200_nvl/serving/perf/H200NVL/Qwen/Qwen3-8B/bf16/tp2"),
-                          "serving_model_config": str(profile / "generation/models/Qwen/Qwen3-8B.json"),
-                          "serving_tp": 2,
-                          "sampling": {"temperature": 0.7, "top_k": 20, "top_p": 0.8,
-                                       "logprobs": 0, "logprobs_mode": "processed_logprobs"},
-                          "reference_attention_implementation": "flash_attention_v3",
-                          "reference_attention_source": "Existing H200 FA3 baseline; reference-model scaling, not A100 native execution",
-                          "sampler_baseline": str(profile / "generation/h200_nvl/sampler.json"),
-                          "transfer_resources": {"host": {"bandwidth_bytes_per_s": 32e9, "latency_ns": 100},
-                              **{f"pcie{r}": {"bandwidth_bytes_per_s": 32e9, "latency_ns": 100} for r in range(2)}},
-                          "transfer_paths": {str(r): ["host", f"pcie{r}"] for r in range(2)}},
-                      "cpu_capacity_bytes": 16 * 2**30, "workload": "workload.json",
-                      "limitations": ["Synthetic model/inputs/fabric; integration and state semantics only, no accuracy claim."]}
+            hardware = json.loads((ROOT / "configs/hardware/h200_nvl_nv6_2gpu.json").read_text())
+            if network == "flowsim":
+                hardware["simai"].pop("network_backend")  # Formal entry defaults to flow-level execution.
+            else:
+                hardware["simai"]["network_backend"] = network
+            hardware["gpu"] = json.loads((profile / "hardware/a100_sxm_80gb.json").read_text())
+            hardware["gpu"].update(memory_capacity_bytes=80 * 2**30, memory_latency_ns=0, compute_capability=8.0)
+            hardware["cpu"]["memory_capacity_bytes"] = 16 * 2**30
+            hardware["interconnect"]["simccl_preset"] = "A100"
+            for edge in hardware["interconnect"]["links"]:
+                edge.update(bandwidth_bytes_per_s=40e9, latency_ns=50)
+            communication = {"link_bw": {"value": 40e9 / 2**30, "source": "assumed"},
+                             "link_latency": {"value": 50, "source": "assumed"},
+                             "endpoint_delay_ns": {"value": 1300, "source": "assumed"},
+                             "collective_scope": {"ranks": 2, "endpoint_delay_ns": 1300},
+                             "collective_links": {
+                                 "all_reduce": {"link_bw": {"value": 25, "source": "assumed"},
+                                                "link_latency": {"value": 300, "source": "assumed"}},
+                                 "all_gather": {"link_bw": {"value": 20, "source": "assumed"},
+                                                "link_latency": {"value": 500, "source": "assumed"}}}}
+            native_perf = directory / "native_perf"
+            hardware_yaml = native_perf / hardware["gpu"]["name"] / "hardware.yaml"
+            hardware_yaml.parent.mkdir(parents=True)
+            hardware_yaml.write_text(json.dumps({"hardware": hardware["gpu"]["name"],
+                                                 "defaults": communication}))
+            hardware["transfer_resources"] = {
+                "host": {"bandwidth_bytes_per_s": 32e9, "latency_ns": 100},
+                **{f"pcie{r}": {"bandwidth_bytes_per_s": 32e9, "latency_ns": 100} for r in range(2)}}
+            hardware["transfer_paths"] = {str(r): ["host", f"pcie{r}"] for r in range(2)}
+            hardware["limitations"] = ["Synthetic test machine and link, not measured A100 parameters"]
+            task = {"scope": "Existing H200 baselines scaled to A100; synthetic one-layer Llama CPU integration",
+                    "model_name": model_name, "model_config": hf_config,
+                    "verl": {"actor_rollout_ref.actor.ppo_micro_batch_size_per_gpu": 1},
+                    "generation": {"max_num_seqs": 4, "max_num_batched_tokens": 32,
+                                   "gpu_memory_utilization": 0.0001, "block_size": 16,
+                                   "enable_chunked_prefill": True, "long_prefill_token_threshold": 0,
+                                   "reserve_full_isl": True, "async_scheduling": True,
+                                   "dtype": "bfloat16", "kv_cache_dtype": "bfloat16",
+                                   "cudagraph": {"mode": "FULL_AND_PIECEWISE"}},
+                    "sampling": {"temperature": 0.7, "top_k": 20, "top_p": 0.8,
+                                 "logprobs": 0, "logprobs_mode": "processed_logprobs"},
+                    "workload": workload}
             output = directory / "run"
-            (directory / "config.json").write_text(json.dumps(config))
-            with contextlib.redirect_stdout(io.StringIO()):
-                status = main(["run", "--config", str(directory / "config.json"), "--output", str(output)])
+            (directory / "hardware.json").write_text(json.dumps(hardware))
+            (directory / "model.json").write_text(json.dumps(task))
+            unrelated = directory / "unrelated_profiles"
+            bad_profile = unrelated / hardware["gpu"]["name"] / "hardware.yaml"
+            bad_profile.parent.mkdir(parents=True)
+            bad_profile.write_text("invalid: [yaml\n")
+
+            def native_profile_root():
+                self.assertNotIn("LLMSERVINGSIM_PROFILE_ROOT", os.environ)
+                return str(native_perf)
+
+            with contextlib.redirect_stdout(io.StringIO()), \
+                    patch("postsim.configuration.VerlFSDP2Source.generate_task", return_value=source) as prepare, \
+                    patch.object(hardware_defaults, "_perf_root", side_effect=native_profile_root), \
+                    patch.dict(os.environ, {
+                    "LLMSERVINGSIM_PROFILE_ROOT": str(unrelated),
+                    "LLMSERVINGSIM_MODEL_CONFIG_ROOT": str(unrelated)}):
+                status = main(["run", "--hardware", str(directory / "hardware.json"),
+                               "--model", str(directory / "model.json"), "--output", str(output)])
+                self.assertEqual(os.environ["LLMSERVINGSIM_PROFILE_ROOT"], str(unrelated))
+            prepare.assert_called_once()
+            self.assertEqual(prepare.call_args.args[0]["model_config"], hf_config)
+            self.assertEqual(prepare.call_args.args[1:], (2, output / "verl"))
             self.assertEqual(status, 0)
             summary = json.loads((output / "summary.json").read_text())
             self.assertEqual(summary["status"], "completed", summary["diagnosis"])
+            native_summaries = list((output / "training").glob("run_*/summary.json"))
+            self.assertTrue(native_summaries)
+            self.assertTrue(all(json.loads(path.read_text())["network_backend"] == network
+                                for path in native_summaries))
             self.assertEqual(summary["completed_rounds"], 1)
             self.assertEqual(summary["versions"]["training_version"], 1)
             self.assertEqual(summary["versions"]["published_version"], 1)
             self.assertEqual(summary["generation"]["generated_tokens"], 24)
-            self.assertEqual(summary["generation"]["memory"]["final_kv_used_blocks"], 0)
+            self.assertTrue(all(item["final_kv_used_blocks"] == 0
+                                for item in summary["generation"]["memory"]["instances"]))
+            report = json.loads((output / "report.json").read_text())
+            self.assertEqual(report["timing"]["total_ns"], summary["total_ns"])
+            self.assertEqual(report["throughput"]["whole_run"]["output_tokens"], 24)
+            self.assertEqual(report["capacity"]["status"], "passed")
+            self.assertEqual(report["kv_cache"]["instances"][0]["final_used_blocks"], 0)
+            self.assertEqual(report["work"]["generation"]["status"], "available")
+            self.assertTrue(report["work"]["generation"]["by_rank"]["0"]["collective_payload_bytes"])
             self.assertFalse(summary["generation"]["accuracy_validated"])
             self.assertGreater(summary["generation"]["cost_model"]["lookup_counts"]["scaled"], 0)
+            self.assertGreater(summary["generation"]["cost_model"]["execution_mode_lookups"]["cuda_graph_reference"], 0)
+            self.assertTrue(any(batch["cudagraph_mode"] for batch in summary["generation"]["batches"]))
             coverage = json.loads((output / "cost_coverage.json").read_text())
             self.assertFalse(coverage["missing"])
             self.assertTrue(all(row["kind"] == "scaled" for row in coverage["covered"]))
@@ -139,13 +189,19 @@ class PortableGRPOTests(unittest.TestCase):
             self.assertEqual(set(roles), {"generate", "sleep", "score", "old_log_prob", "reference",
                                          "advantage", "update", "publish"})
             self.assertEqual(len(roles), 8)
+            advantage, = [event["completion"] for event in events
+                          if event["event"] == "completed" and event["command"]["role"] == "advantage"]
+            self.assertEqual(advantage["end_ns"] - advantage["start_ns"], CONTROL_PRESETS_NS["advantage"])
+            score, = [event["completion"] for event in events
+                      if event["event"] == "completed" and event["command"]["role"] == "score"]
+            self.assertEqual(score["end_ns"] - score["start_ns"], CONTROL_PRESETS_NS["rule_score"])
             self.assertEqual([event["time_ns"] for event in events], sorted(event["time_ns"] for event in events))
             preparation = [event for event in events
                            if event["event"] == "node_complete"
-                           and event["operation_id"].rsplit("/", 1)[-1] in CPU_VMM_PRESETS_NS["preparation"]]
+                           and event["operation_id"].rsplit("/", 1)[-1] in CONTROL_PRESETS_NS["preparation"]]
             self.assertFalse(any(event.get("operation_id", "").endswith("/prepare_buffers") for event in events))
             starts = {event["operation_id"]: event["time_ns"] for event in events if event["event"] == "node_start"}
-            for transaction, duration in CPU_VMM_PRESETS_NS["preparation"].items():
+            for transaction, duration in CONTROL_PRESETS_NS["preparation"].items():
                 nodes = [event for event in preparation if event["operation_id"].endswith("/" + transaction)]
                 self.assertTrue(nodes, transaction)
                 if transaction.startswith("optimizer_"):
@@ -154,10 +210,31 @@ class PortableGRPOTests(unittest.TestCase):
                     self.assertEqual(event["time_ns"] - starts[event["operation_id"]], duration)
             sleep, = [event["completion"] for event in events
                       if event["event"] == "completed" and event["command"]["role"] == "sleep"]
-            self.assertEqual(sleep["end_ns"] - sleep["start_ns"], CPU_VMM_PRESETS_NS["management"]["sleep"])
+            self.assertEqual(sleep["end_ns"] - sleep["start_ns"], CONTROL_PRESETS_NS["management"]["sleep"])
             runtime = json.loads((output / "config.json").read_text())
-            self.assertEqual(runtime["transition_costs"]["duration_ns"], CPU_VMM_PRESETS_NS["management"])
-            self.assertEqual(runtime["cpu_vmm_preset"]["duration_ns"], CPU_VMM_PRESETS_NS)
+            self.assertEqual(runtime["model"]["training"], json.loads(json.dumps(source)))
+            self.assertEqual((output / "physical_topology.txt").read_text(),
+                             "2 2 0 0 1 A100\n0 1 320Gbps 50ns 0\n")
+            physical_cluster = json.loads((output / "physical_cluster.json").read_text())
+            for key in ("link_bw", "link_latency", "collective_links", "endpoint_delay_ns"):
+                self.assertNotIn(key, physical_cluster)
+            serving_network = yaml.safe_load((output / "backend/network.yml").read_text())
+            graph = serving_network["physical_network"]
+            self.assertEqual(graph["rank_to_node"], [0, 1])
+            self.assertEqual(graph["nodes"], hardware["interconnect"]["nodes"])
+            edge, = graph["links"]
+            self.assertEqual((edge["source"], edge["target"]), (0, 1))
+            self.assertEqual(edge["bandwidth_bytes_per_s"], 40e9)
+            self.assertEqual(edge["latency_ns"], 50)
+            for operation, settings in communication["collective_links"].items():
+                override = edge["collective_overrides"][operation]
+                self.assertEqual(override["bandwidth_bytes_per_s"], settings["link_bw"]["value"] * 2**30)
+                self.assertEqual(override["latency_ns"], settings["link_latency"]["value"])
+            self.assertNotIn("collective_networks", serving_network)
+            serving_system = json.loads((output / "backend/system.json").read_text())
+            self.assertEqual(serving_system["endpoint-delay"], 1300)
+            self.assertEqual(runtime["transition_costs"]["duration_ns"], CONTROL_PRESETS_NS["management"])
+            self.assertEqual(runtime["cpu_vmm_preset"]["duration_ns"], CONTROL_PRESETS_NS)
             views = summary["storage"]["views"]
             self.assertFalse(any(name.endswith((":copy_input", ":local", ":full", ":bucket")) for name in views))
             self.assertTrue(any(name.startswith("reference:") for name in views))

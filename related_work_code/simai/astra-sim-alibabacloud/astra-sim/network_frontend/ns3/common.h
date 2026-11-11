@@ -66,6 +66,7 @@ std::string dctcp_rate_ai = "1000Mb/s";
 
 bool clamp_target_rate = false, l2_back_to_zero = false;
 double error_rate_per_link = 0.0;
+bool topology_has_packet_loss = false;
 uint32_t has_win = 1;
 uint32_t global_t = 1;
 uint32_t mi_thresh = 5;
@@ -691,7 +692,7 @@ void SetConfig() {
   }
 }
 
-void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_finish)(FILE *, Ptr<RdmaQueuePair>)) {
+void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_finish)(FILE *, Ptr<RdmaQueuePair>), bool packet_network) {
 
   topof.open(topology_file.c_str());
   flowf.open(flow_file.c_str());
@@ -777,6 +778,7 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
     qbb.SetChannelAttribute("Delay", StringValue(link_delay));
 
     if (error_rate > 0) {
+      topology_has_packet_loss = true;
       Ptr<RateErrorModel> rem = CreateObject<RateErrorModel>();
       Ptr<UniformRandomVariable> uv = CreateObject<UniformRandomVariable>();
       rem->SetRandomVariable(uv);
@@ -847,14 +849,17 @@ void SetupNetwork(void (*qp_finish)(FILE *, Ptr<RdmaQueuePair>),void (*send_fini
       for (uint32_t j = 1; j < sw->GetNDevices(); j++) {
         Ptr<QbbNetDevice> dev = DynamicCast<QbbNetDevice>(sw->GetDevice(j));
         uint64_t rate = dev->GetDataRate().GetBitRate();
-        NS_ASSERT_MSG(rate2kmin.find(rate) != rate2kmin.end(),
-                      "must set kmin for each link speed");
-        NS_ASSERT_MSG(rate2kmax.find(rate) != rate2kmax.end(),
-                      "must set kmax for each link speed");
-        NS_ASSERT_MSG(rate2pmax.find(rate) != rate2pmax.end(),
-                      "must set pmax for each link speed");
-        sw->m_mmu->ConfigEcn(j, rate2kmin[rate], rate2kmax[rate],
-                             rate2pmax[rate]);
+        // FlowSim uses physical links, not packet ECN thresholds.
+        if (packet_network) {
+          NS_ASSERT_MSG(rate2kmin.find(rate) != rate2kmin.end(),
+                        "must set kmin for each link speed");
+          NS_ASSERT_MSG(rate2kmax.find(rate) != rate2kmax.end(),
+                        "must set kmax for each link speed");
+          NS_ASSERT_MSG(rate2pmax.find(rate) != rate2pmax.end(),
+                        "must set pmax for each link speed");
+          sw->m_mmu->ConfigEcn(j, rate2kmin[rate], rate2kmax[rate],
+                               rate2pmax[rate]);
+        }
         uint64_t delay = DynamicCast<QbbChannel>(dev->GetChannel())
                              ->GetDelay()
                              .GetTimeStep();

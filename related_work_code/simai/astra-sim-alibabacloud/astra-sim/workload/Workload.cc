@@ -62,7 +62,7 @@ Workload::Workload(
   std::ifstream input(name);
   std::string format;
   input >> format;
-  if (format == "POSTSIM_DAG_V1" || format == "POSTSIM_DAG_V2") {
+  if (format == "POSTSIM_DAG_V4") {
     model_parallel_npu_group = 1;
     expert_parallel_npu_group = 1;
     pipeline_model_parallelism = vpp = GA = 1;

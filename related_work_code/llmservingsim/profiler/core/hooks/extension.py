@@ -143,10 +143,12 @@ class Extension:
         # single-sample measurements don't mitigate.
         from vllm.profiler.layerwise_profile import layerwise_profile
 
+        # Independent mutable batches, prepared outside the device trace.
+        batches = [_fresh_batch() for _ in range(iterations)]
         with force_moe_routing(route):
             with layerwise_profile() as hook:
-                for _ in range(iterations):
-                    complete_forward(self.model_runner, _fresh_batch())
+                for batch in batches:
+                    complete_forward(self.model_runner, batch)
 
         from .cuda_timing import from_vllm
         from profiler.core.measurement import layerwise_measurement
