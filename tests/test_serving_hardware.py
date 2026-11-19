@@ -19,6 +19,25 @@ from fixtures import ASTRA, ROOT, SERVING, collective_plan, prepared_task
 @unittest.skipUnless(ASTRA.is_file() and importlib.util.find_spec("chakra"),
                      "Requires native LLMServingSim ASTRA/Chakra")
 class ServingHardwareTests(unittest.TestCase):
+    def test_local_ring_uses_configured_endpoint_service(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            durations = []
+            for endpoint in (10, 2500):
+                backend = NativeAstraBackend(SERVING, Path(temporary) / str(endpoint), ranks=2)
+                try:
+                    path = backend.output / "system.json"
+                    system = json.loads(path.read_text())
+                    system["endpoint-delay"] = endpoint
+                    path.write_text(json.dumps(system))
+                    operations = tuple(Operation(f"all_reduce_r{rank}", "all_reduce", rank, 0,
+                        communication_bytes=8) for rank in range(2))
+                    plan = ExecutionPlan(Command("endpoint", "generate", 0, (), 0),
+                        operations, (), (), (), "local ring endpoint regression")
+                    durations.append(backend.execute(plan).end_ns)
+                finally:
+                    backend.close()
+            self.assertGreater(durations[1] - durations[0], 2500 - 10)
+
     def test_target_hbm_reaches_native_system_without_changing_endpoint_defaults(self):
         sys.path.insert(0, str(SERVING))
         self.addCleanup(sys.path.remove, str(SERVING))

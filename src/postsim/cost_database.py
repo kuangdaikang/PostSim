@@ -49,6 +49,10 @@ class CostDatabase:
         self.control_presets_ns = control["duration_ns"]
         self.control_source = control["source"]
         self.basis = basis or {}
+        self.basis["hardware_execution_efficiency"] = {
+            "baseline": baseline_hardware.execution_efficiency,
+            "target": target_hardware.execution_efficiency,
+            "definition": "One relative multiplier per GPU; reference normalized to 1, not utilization"}
         self.communication_estimates = communication_estimates
         self.communication_source = communication_source
 

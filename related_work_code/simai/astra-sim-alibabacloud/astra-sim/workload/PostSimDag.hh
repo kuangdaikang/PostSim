@@ -3,6 +3,7 @@
 #define POSTSIM_DAG_HH
 #include "astra-sim/system/Callable.hh"
 #include <map>
+#include <memory>
 #include <set>
 #include <string>
 #include <vector>
@@ -44,7 +45,13 @@ class PostSimDag : public Callable {
     int strategy;
     std::vector<int> members;
   };
-  std::map<int, Group> groups;
+  struct ParsedGraph {
+    int gpu_count;
+    std::vector<std::map<int, Node>> rank_nodes;
+    std::shared_ptr<const std::map<int, Group>> groups;
+  };
+  static ParsedGraph load(const std::string& path, int gpu_count);
+  std::shared_ptr<const std::map<int, Group>> groups;
   std::map<int, int> next_collective;
   size_t completed = 0;
   void issue_ready();

@@ -51,13 +51,8 @@ def run_sync_rl(hardware, task, output, *, serving_repository, simai_binary, cos
     else:
         from .megatron_publication import MegatronPublicationModel, megatron_publication_cost_keys
         publication_class, publication_keys = MegatronPublicationModel, megatron_publication_cost_keys(source)
-    def cost_tasks():
-        for workload in workloads.values():
-            for index in range(len(workload.source["steps"])):
-                yield from workload.tasks(index)
-            for forward in workload.source["forwards"]:
-                yield from workload.forward_tasks(forward["round_id"], forward["role"])
-    coverage = costs.coverage(cost_tasks(), extra_keys=publication_keys)
+    coverage = costs.coverage_keys((key for workload in workloads.values() for key in workload.cost_keys()),
+                                   extra_keys=publication_keys)
     (output / "cost_coverage.json").write_text(json.dumps(coverage, indent=2) + "\n")
     if coverage["missing"]:
         raise CoverageMissing(f"{len(coverage['missing'])} costs missing; see {output / 'cost_coverage.json'}")
@@ -97,7 +92,9 @@ def run_sync_rl(hardware, task, output, *, serving_repository, simai_binary, cos
                     raise ValueError(f"Duplicate component communication group: {name}")
                 groups[name] = members
                 strategies[name] = prepared["parallel"]["group_strategies"][name]
-    training = SimAIDagBackend(SimAISimulation(simai_binary, timeout_s=1800,
+    # Large mixed collectives can execute without a storage notification for hours.
+    # This is a host wall-clock guard, independent of simulated task costs.
+    training = SimAIDagBackend(SimAISimulation(simai_binary, timeout_s=21600,
         environment=hardware["simai"]["environment"],
         network_backend=hardware["simai"].get("network_backend", "flowsim")),
         output / "physical_topology.txt", output / "network.conf", output / "training",
@@ -125,7 +122,7 @@ def run_sync_rl(hardware, task, output, *, serving_repository, simai_binary, cos
         from .world_inference import WorldModelInference
         world = WorldModelInference(task['planning']['world_model'], repository=serving_repository,
             provider=database.serving(sampling=task['sampling']), output=output / 'world_model',
-            submit_ns=presets['preparation']['operator_submit'])
+            submit_ns=presets['kernel_submit'])
         planning = PlanningGeneration(generation, workload_input, world, hardware,
             task['planning'], task['model_config']['vision_config'], presets['preparation']['operator_submit'])
         if reward is not None and reward.inference.media_inputs is not None:

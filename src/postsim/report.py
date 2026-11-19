@@ -44,31 +44,57 @@ def _add_work(record, kind, duration=0, payload=0):
 
 
 def _training_work(directory):
-    graphs = sorted((directory / "training").glob("graph_*.txt"))
+    graphs = 0
     by_rank = defaultdict(_work_record)
-    for path in graphs:
-        with path.open() as stream:
-            header = next(stream).split()
-            if header[0] != "POSTSIM_DAG_V4":
-                raise ValueError(f"Unsupported training graph format: {header[0]}")
-            for _ in range(int(header[3]) + int(header[4])):
-                next(stream)
-            for line in stream:
-                fields = line.split()
-                _add_work(by_rank[fields[1]], fields[2], int(fields[3]), int(fields[4]))
-    return {"status": "available" if graphs else "not_available", "graphs": len(graphs),
+    for path in sorted((directory / "training").glob("run_*/summary.json")):
+        work = json.loads(path.read_text()).get("work")
+        if work is None:
+            continue
+        graphs += work["graphs"]
+        for rank, record in work["by_rank"].items():
+            total = by_rank[rank]
+            for key in ("nodes", "gpu_compute_service_ns", "host_service_ns", "memory_transfer_bytes"):
+                total[key] += record[key]
+            for kind, payload in record["collective_payload_bytes"].items():
+                total["collective_payload_bytes"][kind] = total["collective_payload_bytes"].get(kind, 0) + payload
+    return {"status": "available" if graphs else "not_available", "graphs": graphs,
             "by_rank": dict(by_rank)}
 
 
+def _inference_node_counter():
+    from chakra.schema.protobuf.et_def_pb2 import (ALL_GATHER, ALL_REDUCE, ALL_TO_ALL, REDUCE_SCATTER,
+        COMM_COLL_NODE, COMP_NODE, MEM_LOAD_NODE, MEM_STORE_NODE)
+
+    collectives = {ALL_GATHER: "all_gather", ALL_REDUCE: "all_reduce", ALL_TO_ALL: "all_to_all",
+                   REDUCE_SCATTER: "reduce_scatter"}
+
+    def count(record, node):
+        if node.type == COMP_NODE:
+            host = any(attr.name == "is_cpu_op" and attr.bool_val for attr in node.attr)
+            # The pinned ASTRA fork consumes this field in ns, despite its name.
+            _add_work(record, "host" if host else "compute", node.duration_micros)
+        elif node.type == COMM_COLL_NODE:
+            attrs = {attr.name: attr for attr in node.attr}
+            _add_work(record, collectives.get(attrs["comm_type"].int64_val, "other_collective"),
+                      payload=attrs["comm_size"].int64_val)
+        elif node.type in (MEM_LOAD_NODE, MEM_STORE_NODE):
+            size = next(attr.uint64_val for attr in node.attr if attr.name == "tensor_size")
+            _add_work(record, "transfer", payload=size)
+
+    return count
+
+
 def _inference_work(directory, inference, role_directory):
-    paths = list((directory / role_directory / "inputs/workload").glob("**/instance*_batch*/*.et"))
+    if "work" in inference:
+        return inference["work"]
+    paths = [path for path in (directory / role_directory / "inputs/workload").rglob("llm.*.et")
+             if path.parent.name.startswith(("instance", "dp_")) and "_batch" in path.parent.name]
     if not paths:
         return {"status": "not_available", "reason": "Inference execution graphs were not retained"}
-    from chakra.schema.protobuf.et_def_pb2 import (ALL_GATHER, ALL_REDUCE, REDUCE_SCATTER,
-        COMM_COLL_NODE, COMP_NODE, MEM_LOAD_NODE, MEM_STORE_NODE, GlobalMetadata, Node)
+    from chakra.schema.protobuf.et_def_pb2 import GlobalMetadata, Node
     from chakra.src.third_party.utils.protolib import decodeMessage
 
-    collectives = {ALL_GATHER: "all_gather", ALL_REDUCE: "all_reduce", REDUCE_SCATTER: "reduce_scatter"}
+    count_node = _inference_node_counter()
     by_rank = defaultdict(_work_record)
     for path in paths:
         record = by_rank[path.name.split(".")[-2]]
@@ -76,16 +102,7 @@ def _inference_work(directory, inference, role_directory):
             decodeMessage(stream, GlobalMetadata())
             node = Node()
             while decodeMessage(stream, node):
-                attrs = {attr.name: attr for attr in node.attr}
-                if node.type == COMP_NODE:
-                    host = attrs.get("is_cpu_op")
-                    # The pinned ASTRA fork consumes this field in ns, despite its name.
-                    _add_work(record, "host" if host and host.bool_val else "compute", node.duration_micros)
-                elif node.type == COMM_COLL_NODE:
-                    _add_work(record, collectives.get(attrs["comm_type"].int64_val, "other_collective"),
-                              payload=attrs["comm_size"].int64_val)
-                elif node.type in (MEM_LOAD_NODE, MEM_STORE_NODE):
-                    _add_work(record, "transfer", payload=attrs["tensor_size"].uint64_val)
+                count_node(record, node)
                 node = Node()
     # ET host durations exclude lookahead already performed under the preceding batch.
     # Report total CPU service rather than confusing the exposed remainder with work.

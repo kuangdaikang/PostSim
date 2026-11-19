@@ -45,6 +45,12 @@ def operator_cost_reference(key):
                   "multiply_backward", "silu", "silu_backward", "temperature_scale",
                   "gradient_zero", "tensor_copy", "grad_norm", "grad_clip", "last_token_pool"):
         return kernel, "fp32" if dtype == "bf16" else "bf16", shape, lengths
+    if kernel in ("entropy_from_logits", "vocab_parallel_cross_entropy",
+                  "vocab_parallel_cross_entropy_backward"):
+        # Native CE promotes to FP32 internally for either input dtype; the
+        # entropy implementation accepts both. Reuse the existing precision
+        # scaling rule rather than requiring a new implementation profile.
+        return kernel, "fp32" if dtype == "bf16" else "bf16", shape, lengths
     return key
 
 
@@ -90,7 +96,7 @@ def operator_work(key):
         flops = (10 if backward else 4) * pairs * heads * dim
         elements = tokens * dim * ((5 * heads + 4 * kv_heads) if backward else (2 * heads + 2 * kv_heads))
         return work(flops, size * elements + tokens * heads * (8 if backward else 4),
-                    "bf16_tensor" if dtype == "bf16" else scalar,
+                    "bf16_tensor_mma_sync",
                     (tokens, heads, kv_heads, dim, pairs, max(lengths), len(lengths)))
     if kernel in ("embedding", "embedding_backward"):
         tokens, vocab, hidden = shape

@@ -56,6 +56,12 @@ class ChunkIdGenerator {
                                            int dest,
                                            ChunkSize chunk_size) noexcept;
 
+    // Only call after the callback tracker has retired every chunk for this key.
+    void retire_if_matched(int tag,
+                           int src,
+                           int dest,
+                           ChunkSize chunk_size) noexcept;
+
   private:
     /// map from (tag, src, dest, chunk_size) tuple to ChunkIdGeneratorEntry
     std::map<Key, ChunkIdGeneratorEntry> chunk_id_map;

@@ -87,7 +87,8 @@ def serving_work(key):
             mean_kv = sum(decode_kv) / n_decode
             features += (n_decode, mean_kv, decode_q_len, max(decode_kv) / mean_kv)
         return OperatorWork(2 * pairs_twice * qh * dim,
-                            size * dim * (2 * queries * qh + 2 * kv_tokens * kvh), tensor, features)
+                            size * dim * (2 * queries * qh + 2 * kv_tokens * kvh),
+                            "bf16_tensor_mma_sync" if "/flash_attention_v2/" in kernel else tensor, features)
     if layer == "embedding":
         tokens, hidden, _ = shape
         return OperatorWork(0, 8 * tokens + 2 * size * tokens * hidden, "fp32", shape)

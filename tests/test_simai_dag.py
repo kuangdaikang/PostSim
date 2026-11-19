@@ -4,7 +4,10 @@ import importlib.util
 import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -14,9 +17,54 @@ from postsim.backends.simai_dag import SimAIDagBackend
 from postsim.backends.astra import NativeAstraBackend
 from postsim.backends.synchronous import SynchronousBackends
 from postsim.contracts import Command, ExecutionPlan, NodeState, Operation
-from postsim.errors import Unsupported
+from postsim.errors import BackendFailure, Unsupported
 from postsim.models import RoleModels
 from fixtures import inputs, BINARY, ASTRA, SERVING
+
+
+class SimAIEventProtocolTests(unittest.TestCase):
+    def test_timeout_tracks_valid_events_and_cleans_up_a_stalled_process(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            timeout_s = 0.6
+            script = """
+import sys
+import time
+for line in (
+    'PostSimTask start 0 1 0 1 first dag compute 0 10',
+    'PostSimTask complete 0 1 10',
+    'PostSimTask start 0 2 10 2 second dag compute 0 10',
+    'PostSimTask complete 0 2 20',
+    'PostSimRank complete 0 20',
+):
+    time.sleep(0.2)
+    print(line, flush=True)
+    assert input() == 'continue'
+"""
+            events = []
+            start = time.monotonic()
+            result = SimAISimulation._interact(
+                [sys.executable, "-u", "-c", script], output, os.environ.copy(), 1, events.append, timeout_s)
+            self.assertGreater(time.monotonic() - start, timeout_s)
+            self.assertEqual(result, (0, {0: 20}, 5))
+            self.assertEqual([event["phase"] for event in events],
+                             ["start", "complete", "start", "complete", "rank_complete"])
+
+            children = []
+            popen = subprocess.Popen
+
+            def launch(*args, **kwargs):
+                process = popen(*args, **kwargs)
+                children.append(process)
+                return process
+
+            stalled = "import time\nwhile True:\n print('ordinary log', flush=True)\n time.sleep(0.05)\n"
+            with patch("postsim.backends.simai.subprocess.Popen", side_effect=launch):
+                with self.assertRaisesRegex(BackendFailure, "event timeout"):
+                    SimAISimulation._interact(
+                        [sys.executable, "-u", "-c", stalled], output, os.environ.copy(), 1, events.append, timeout_s)
+            self.assertIsNotNone(children[0].poll())
+            self.assertIn("ordinary log", (output / "native.log").read_text())
 
 
 @unittest.skipUnless(BINARY.is_file(), "Build the native SimAI/ns-3 DAG frontend first")
@@ -165,6 +213,14 @@ class SimAIDagTests(unittest.TestCase):
             self.assertEqual(backend.runs[0]["rank0_streams_injected"], 3)
             self.assertEqual(backend.runs[0]["network_backend"], network)
             self.assertEqual(len(events), 2 * len(operations))
+            work = backend.runs[0]["work"]
+            self.assertEqual(work["graphs"], 1)
+            for rank in range(2):
+                record = work["by_rank"][str(rank)]
+                self.assertEqual(record["nodes"], 6)
+                self.assertEqual(record["gpu_compute_service_ns"], 20_001_000 + 1000 * (rank + 1))
+                self.assertEqual(record["collective_payload_bytes"],
+                                 {"all_gather": 65536, "reduce_scatter": 131072, "all_reduce": 4})
             # Packet-mode send completion must not fire once per packet.
             if network == "ns3":
                 log = (output / "backend/run_0000/communication.log").read_text()

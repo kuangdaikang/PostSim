@@ -24,7 +24,7 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src:tests \
 | 神经奖励模型 | `test_pooling` 核对分类内核；`test_reward` 核对共同时间线和一级休眠 |
 | 原生执行与资源调度 | `test_simai_dag`、`test_transfer_resources`；只改 FlowSim 核心时用 `test_flowsim` |
 | 存储账本 | `test_state`；改变分配/释放合同后补一个受影响的原生角色用例 |
-| 成本读取、缩放和覆盖 | `test_cost_database`、`test_portable_costs`、`test_serving_costs`、`test_estimated_costs`、`test_ppo_costs` 中对应项 |
+| 成本读取、缩放和覆盖 | 预检去重用 `test_cost_precheck`；读取与估算用 `test_cost_database`、`test_portable_costs`、`test_serving_costs`、`test_estimated_costs`、`test_ppo_costs` 中对应项 |
 | 固定世界模型规划 | 结构/codec算子用 `test_world_model`；输入规则用 `test_planning_input`；原生生成展开、多副本依赖和释放用 `test_planning` |
 | 完整同步工作流 | GRPO 用 `test_portable_grpo`；PPO 用 `test_ppo`；不重复运行所有角色集成 |
 | 报告与指标 | `test_report`；改变正式输出接线时加一个受影响的整程用例 |

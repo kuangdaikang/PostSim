@@ -15,6 +15,7 @@ LICENSE file in the root directory of this source tree.
 #include <json/json.hpp>
 
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <stdlib.h>
 #include <unistd.h>
@@ -430,7 +431,7 @@ void Workload::call(EventType event, CallData* data) {
     }
 
     if (event == EventType::CollectiveCommunicationFinished) {
-        IntData* int_data = (IntData*)data;
+        unique_ptr<IntData> int_data(static_cast<IntData*>(data));
         hw_resource->tics_gpu_comms += int_data->execution_time;
         uint64_t node_id = collective_comm_node_id_map[int_data->data];
         shared_ptr<Chakra::ETFeederNode> node = et_feeder->lookupNode(node_id);
@@ -454,6 +455,7 @@ void Workload::call(EventType event, CallData* data) {
         // more statistics in the workload layer
         delete collective_comm_wrapper_map[int_data->data];
         collective_comm_wrapper_map.erase(int_data->data);
+        collective_comm_node_id_map.erase(int_data->data);
         et_feeder->removeNode(node_id);
 
     } else {

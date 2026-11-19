@@ -28,8 +28,9 @@ htmlcov/
 # Historical research evidence/design stays local, not runtime inputs.
 /validation/
 
-# Keep profiles/**/*.json, profiles/**/*.csv and topology files versioned.
-/profiles/
+# Keep only the cost database README versioned; all data stay local.
+/profiles/*
+!/profiles/README.md
 # Vendor only the backends and workload source actually called by PostSim.
 /related_work_code/*
 !/related_work_code/README.md
@@ -39,6 +40,8 @@ htmlcov/
 !/related_work_code/realhf_sync_fix.patch
 !/related_work_code/realhf_capacity_fix.patch
 !/related_work_code/realhf_bandwidth_fix.patch
+!/related_work_code/realhf_parameter_family_fix.patch
+!/related_work_code/simai_analytical_local_dp_fix.patch
 !/related_work_code/simai/
 !/related_work_code/llmservingsim/
 !/related_work_code/verl/

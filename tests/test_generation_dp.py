@@ -332,6 +332,10 @@ class GenerationDPTests(unittest.TestCase):
             self.assertEqual(difference, (8//2 - 8//4) * 3 * 16 * 32 * 2)
             self.assertEqual(completions[0].end_ns, completions[1].start_ns)
             self.assertTrue(all(c.end_ns - c.start_ns < 1_000_000 for c in completions))
+            from postsim.report import _inference_work
+            self.assertEqual(parallel['work'], _inference_work(root/'parallel',
+                {key: value for key, value in parallel.items() if key != 'work'}, 'generation'))
+            self.assertEqual(set(parallel['work']['by_rank']), {'0', '1', '2', '3'})
 
     def test_separate_moe_servers_scope_ep_to_their_own_group(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -1,11 +1,11 @@
-"""State bytes, optimizer precision transfer and whole-reference offload."""
+"""State bytes, precision transitions and reference tensor offload."""
 import unittest
 
 from postsim.costs import PortableOperatorCosts
 from postsim.cost_database import CostDatabase
 from postsim.hardware import GPUHardware
 from postsim.megatron import MegatronOperatorWorkload
-from postsim.megatron_state import MegatronStorageLayout
+from postsim.megatron_state import MegatronStorageLayout, parameter_layout
 from postsim.operator_work import operator_work
 from postsim.state import StorageLedger
 from test_megatron import source
@@ -25,6 +25,29 @@ def ancestors(tasks, identifier):
 
 
 class MegatronPrecisionTests(unittest.TestCase):
+    def test_fp32_outputs_keep_bf16_heads_and_local_critic_casts(self):
+        for value in (False, True):
+            data = source(False)
+            if value:
+                data['model']['head']['kind'] = 'value'
+                data['model'].update(parameter_layout(data['model'], data['parallel']))
+            tasks = MegatronOperatorWorkload(data).tasks(0)
+            nodes = {t.task_id: t for t in tasks}
+            outputs = [t for t in tasks if t.task_id.endswith('/head_output_cast')]
+            self.assertTrue(outputs)
+            for cast in outputs:
+                prefix = cast.task_id.rsplit('/', 1)[0]
+                head = nodes[prefix + '/head']
+                back = nodes[prefix + '/head_gradient_cast']
+                self.assertEqual(head.dtype, 'bf16')
+                self.assertEqual(cast.cost_key[:2], ('gradient_cast_bf16_fp32', 'fp32'))
+                self.assertEqual(back.cost_key, ('gpu_cast_fp32_bf16', 'fp32', (*cast.shape, 1), ()))
+                self.assertEqual(cast.shape[0], head.shape[0] * head.shape[1])
+                if value:
+                    self.assertIn(cast.task_id, ancestors(tasks, prefix + '/values_gather'))
+            self.assertTrue(all(t.dtype == 'fp32' for t in tasks if t.kernel in (
+                'temperature_scale', 'vocab_parallel_cross_entropy', 'vocab_parallel_cross_entropy_backward')))
+
     def test_catalog_covers_low_precision_moe_and_reference(self):
         data = source(True)
         data['settings'].update(grad_reduce_in_fp32=False, precision_aware_optimizer=True, reference_param_offload=True)
@@ -60,7 +83,7 @@ class MegatronPrecisionTests(unittest.TestCase):
         self.assertTrue(all(t.state.read_views and t.state.write_views for t in casts))
         self.assertTrue(all(t.dtype == 'bf16' for t in tasks if t.kernel == 'gradient_zero'))
 
-    def test_reference_whole_model_transfers_move_storage_between_host_and_gpu(self):
+    def test_reference_tensor_transfers_move_storage_between_host_and_gpu(self):
         data = source(True)
         data['settings']['reference_param_offload'] = True
         data['transfer_paths'] = {str(rank): [f'pcie{rank}'] for rank in range(4)}
@@ -76,19 +99,22 @@ class MegatronPrecisionTests(unittest.TestCase):
             tasks = work.forward_tasks(round_id, 'reference')
             for rank in range(4):
                 local = [t for t in tasks if t.rank == rank]
-                load, unload = local[0], local[-1]
-                self.assertEqual((load.kind, unload.kind), ('transfer', 'transfer'))
-                self.assertEqual(load.memory_bytes, layout.parameter_bytes(rank))
-                self.assertEqual(unload.memory_bytes, load.memory_bytes)
-                self.assertEqual(load.transfer_path, (f'pcie{rank}',))
-                self.assertTrue({t.task_id for t in local if t.kind == 'compute'} <= ancestors(local, unload.task_id))
+                copies = {direction: [t for t in local if t.kind == 'transfer'
+                    and f'/reference/{direction}/parameter' in t.task_id] for direction in ('load', 'unload')}
+                for direction, rows in copies.items():
+                    self.assertGreater(len(rows), 1)
+                    self.assertEqual(sum(t.memory_bytes for t in rows), layout.parameter_bytes(rank))
+                    self.assertTrue(all(t.transfer_path == (f'pcie{rank}',) for t in rows))
+                self.assertEqual([t.memory_bytes for t in copies['load']], [t.memory_bytes for t in copies['unload']])
+                self.assertTrue({t.task_id for t in local if t.kind == 'compute'} <=
+                                ancestors(local, copies['unload'][-1].task_id))
             for task in tasks:
                 state = task.state
                 if state:
                     lease = ledger.admit(task.task_id, state.memory, state.read_views, state.write_views,
                         state.completed_bindings, state.required_devices, state.completed_aliases, state.released_views)
                     ledger.finish(lease, completed=True)
-                    if task.task_id.endswith('/reference/load'):
+                    if task.kind == 'transfer' and '/reference/load/' in task.task_id and state.completed_aliases:
                         self.assertEqual(ledger.used('cpu:0'), cpu_bytes - layout.parameter_bytes(task.rank))
             self.assertEqual(ledger.used('cpu:0'), cpu_bytes)
             self.assertTrue(all(ledger.used(f'gpu:{rank}') == 0 for rank in range(4)))

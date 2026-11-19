@@ -64,8 +64,9 @@ class CallbackTracker {
      * @param dest dest NPU ID of the sim_send() or sim_recv() call
      * @param chunk_size chunk size of the sim_send() or sim_recv() call
      * @param chunk_id id of the chunk
+     * @return true if no chunks remain for (tag, src, dest, chunk_size)
      */
-    void pop_entry(int tag,
+    bool pop_entry(int tag,
                    int src,
                    int dest,
                    ChunkSize chunk_size,

@@ -68,7 +68,7 @@ class NodeState:
     released_views: tuple[str, ...] = ()  # remove only after node completion
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class Operation:
     operation_id: str
     kind: str

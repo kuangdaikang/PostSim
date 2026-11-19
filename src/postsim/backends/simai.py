@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import re
 import queue
+import shutil
 import subprocess
 import threading
 import time
@@ -35,15 +36,15 @@ class SimAISimulation:
                 raise FileNotFoundError(path)
         output = output.resolve()
         output.mkdir(parents=True, exist_ok=False)
-        (output / "workload.txt").write_bytes(workload.read_bytes())
-        (output / "topology.txt").write_bytes(topology.read_bytes())
+        shutil.copyfile(workload, output / "workload.txt")
+        shutil.copyfile(topology, output / "topology.txt")
         lines = []
         for line in network_config.read_text().splitlines():
             fields = line.split()
             if fields and fields[0] in ("FLOW_FILE", "TRACE_FILE"):
                 source = network_config.parent / fields[1]
                 target = output / (fields[0].lower() + ".txt")
-                target.write_bytes(source.read_bytes())
+                shutil.copyfile(source, target)
                 line = f"{fields[0]} {target}"
             elif fields and fields[0] in ("TRACE_OUTPUT_FILE", "FCT_OUTPUT_FILE", "PFC_OUTPUT_FILE"):
                 line = f"{fields[0]} {output / (fields[0].lower() + '.txt')}"
@@ -65,9 +66,11 @@ class SimAISimulation:
         # A single wall thread can still have several out-of-order LPs in MTP.
         env["POSTSIM_NATIVE_SINGLE_LP"] = "1"
         env["AS_LOG_NAME"] = str(output / "communication.log")
-        header = topology.read_text().splitlines()[0].split()
+        with topology.open() as stream:
+            header = stream.readline().split()
         ranks = int(header[0]) - int(header[2]) - int(header[3])
-        workload_header = workload.read_text().splitlines()[0].split()
+        with workload.open() as stream:
+            workload_header = stream.readline().split()
         dag = workload_header[0] == "POSTSIM_DAG_V4"
         rank_times, task_events = {}, 0
         if on_event is None:
@@ -177,6 +180,7 @@ class SimAISimulation:
                 on_event(event)
                 process.stdin.write("continue\n")
                 process.stdin.flush()
+                deadline = time.monotonic() + timeout_s
             returncode = process.wait(timeout=max(0.1, deadline - time.monotonic()))
             if active or set(rank_times) != set(range(ranks)):
                 raise BackendFailure("Native SimAI did not complete every task and GPU rank")

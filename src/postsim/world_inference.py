@@ -281,7 +281,7 @@ class WorldModelInference:
                 source, = spec.inputs
                 output, = spec.outputs
                 released = (source,) if last_use[source] == index and source not in keep else ()
-                operations.append(Operation(name, 'host', rank, self.submit_ns, (tail, host_tail),
+                operations.append(Operation(name, 'host', rank, 0, (tail, host_tail),
                     state=NodeState(read_views=() if released else (view(source),),
                         write_views=tuple(view(source) for source in released),
                         completed_aliases=((view(output.name), view(source)),),
@@ -298,7 +298,14 @@ class WorldModelInference:
                     raise CoverageMissing(f'World-model operator is not covered: {key}') from error
             cost = self.lookups[key]
             submission = name + '/submit'
-            operations.append(Operation(submission, 'host', rank, self.submit_ns, (host_tail,)))
+            # These reference entries are explicitly unfused or loop over
+            # tensors. Their aggregate GPU cost is still charged only once.
+            calls = 1
+            if spec.kernel == 'gpu_cast_fp32_bf16':
+                calls = spec.shape[1]
+            elif spec.kernel == 'rms_norm':
+                calls = 8 if spec.dtype == 'bf16' else 6
+            operations.append(Operation(submission, 'host', rank, calls * self.submit_ns, (host_tail,)))
             host_tail = submission
             outputs = {t.name: t for t in spec.outputs}
             new = {name: t for name, t in outputs.items() if name not in existing}
@@ -329,7 +336,8 @@ class WorldModelInference:
                 completed_bindings=((cpu_output, cpu_output),))))
         record = dict(batch=batch, predicted_frames=frames, input_bytes=input_bytes, output_bytes=output_bytes,
             output_storage_bytes=output.nbytes, gpu_service_ns=sum(phases.values()),
-            host_service_ns=(len(specs) + 1) * self.submit_ns, operator_count=len(specs),
+            host_service_ns=sum(op.duration_ns for op in operations if op.kind == 'host'),
+            operator_count=len(specs),
             phase_gpu_service_ns=dict(phases), operator_cost_counts=dict(kinds), **work,
             cost_kind='operator_level', cost_source='Task architecture; native LLMServingSim Llama trace and shared operator database',
             prefill_tokens_per_frame=[self.layout['context_tokens'] + i * (self.layout['frame_tokens'] + 1) for i in range(frames)],

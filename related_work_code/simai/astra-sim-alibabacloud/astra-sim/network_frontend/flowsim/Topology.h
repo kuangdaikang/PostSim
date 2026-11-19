@@ -10,7 +10,6 @@ LICENSE file in the root directory of this source tree.
 #include <vector>
 #include <list>
 #include <unordered_map>
-#include <unordered_set>
 #include <limits>
 #include <set>
 #include "EventQueue.h"
@@ -60,12 +59,15 @@ class Topology {
   
   // Chunk-based simulation (proven approach)
   std::list<std::unique_ptr<Chunk>> active_chunks_ptrs;
-  std::list<Chunk*> active_chunks;
+  std::vector<Chunk*> active_chunks;
   
   // Batching support for collective operations
   std::vector<Chunk*> pending_chunks_;      // Chunks waiting to be processed as a batch
   uint64_t last_batch_time_;                // When the current batch started
   EventId batch_timeout_event_id_;              // Event ID for batch timeout
+  EventId completion_event_id_ = 0;
+  EventTime last_advance_time_ = 0;
+  uint64_t rate_update_epoch_ = 0;
   static constexpr uint64_t BATCH_TIMEOUT_NS = 0; // immediate processing like NS3, but with batched rate updates
   
   // Batch-centric tracking for NCCL operations
@@ -80,9 +82,7 @@ class Topology {
   void add_chunk_to_links(Chunk* chunk);
   void associate_chunk_with_links(Chunk* chunk);
   void update_link_states();
-  double calculate_bottleneck_rate(const std::pair<DeviceId, DeviceId>& link, const std::set<Chunk*>& fixed_chunks);
   double calculate_path_latency(Chunk* chunk);
-  void remove_chunk_from_links(Chunk* chunk);
   static void chunk_completion_callback(void* arg) noexcept;
   
   // Batching methods (performance optimization)

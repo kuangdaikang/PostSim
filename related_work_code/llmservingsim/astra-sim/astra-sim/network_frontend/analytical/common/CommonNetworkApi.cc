@@ -5,6 +5,7 @@ LICENSE file in the root directory of this source tree.
 
 #include "common/CommonNetworkApi.hh"
 #include <cassert>
+#include <memory>
 
 using namespace AstraSim;
 using namespace AstraSimAnalytical;
@@ -35,8 +36,8 @@ void CommonNetworkApi::process_chunk_arrival(void* args) noexcept {
     assert(args != nullptr);
 
     // parse chunk data
-    auto* const data =
-        static_cast<std::tuple<int, int, int, uint64_t, int>*>(args);
+    const auto data = std::unique_ptr<std::tuple<int, int, int, uint64_t, int>>(
+        static_cast<std::tuple<int, int, int, uint64_t, int>*>(args));
     const auto [tag, src, dest, count, chunk_id] = *data;
 
     // search tracker
@@ -50,7 +51,9 @@ void CommonNetworkApi::process_chunk_arrival(void* args) noexcept {
         entry.value()->invoke_recv_handler();
 
         // remove entry
-        tracker.pop_entry(tag, src, dest, count, chunk_id);
+        if (tracker.pop_entry(tag, src, dest, count, chunk_id)) {
+            chunk_id_generator.retire_if_matched(tag, src, dest, count);
+        }
     } else {
         // run only send callback, as recv is not ready yet.
         entry.value()->invoke_send_handler();
@@ -116,7 +119,9 @@ int CommonNetworkApi::sim_recv(void* const buffer,
             // transmission already finished, run callback immediately
 
             // pop entry
-            callback_tracker.pop_entry(tag, src, dst, count, chunk_id);
+            if (callback_tracker.pop_entry(tag, src, dst, count, chunk_id)) {
+                chunk_id_generator.retire_if_matched(tag, src, dst, count);
+            }
 
             // run recv callback immediately
             const auto delta = timespec_t{NS, 0};

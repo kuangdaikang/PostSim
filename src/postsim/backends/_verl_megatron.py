@@ -80,7 +80,8 @@ def parallel_layout(engine, ranks, component):
     groups, strategies, by_rank = {}, {}, {str(r): {} for r in range(ranks)}
     for kind, values, strategy in (("tp", dense.get_ranks("tp"), "tp"),
             ("dp", dense.get_ranks("dp"), "dp"), ("ep", expert.get_ranks("ep"), "ep"),
-            ("expert_dp", expert.get_ranks("dp"), "dp_ep")):
+            ("expert_dp", expert.get_ranks("dp"), "dp_ep"),
+            ("tp_ep", expert.get_ranks("tp-ep"), "tp")):
         for index, members in enumerate(values):
             name = f"{component}.{kind}{index}"
             groups[name], strategies[name] = members, strategy
@@ -197,6 +198,7 @@ def model_description(hf_data, engine, parallel, component):
         gradient_accumulation_fusion=provider.gradient_accumulation_fusion,
         moe_grouped_gemm=bool(provider.moe_grouped_gemm) if experts else False,
         moe_permute_fusion=bool(provider.moe_permute_fusion) if experts else False,
+        calculate_per_token_loss=bool(provider.calculate_per_token_loss),
         provider=type(provider).__name__)
     if kind == "qwen3_vl":
         if (provider.freeze_language_model or not provider.freeze_vision_model

@@ -54,15 +54,31 @@ class MegatronStatePrecisionTests(unittest.TestCase):
             for view in row['views']:
                 ledger.bind(view, row['id'])
         host_bytes = ledger.used('cpu:0')
-        for rank in range(4):
-            finish(ledger, f'load:r{rank}', layout.reference_load(rank, f'load:r{rank}'))
-            self.assertEqual(ledger.used(f'gpu:{rank}'), layout.parameter_bytes(rank))
-            self.assertEqual(ledger.used('cpu:0'), host_bytes - layout.parameter_bytes(rank))
-            self.assertTrue(all(view in ledger.views for view in layout.parameter_views(rank)))
-            finish(ledger, f'unload:r{rank}', layout.reference_unload(rank))
-            self.assertEqual(ledger.used(f'gpu:{rank}'), 0)
-            self.assertEqual(ledger.used('cpu:0'), host_bytes)
-            self.assertTrue(all(view not in ledger.views for view in layout.parameter_views(rank)))
+        for round_id in range(2):
+            for rank in range(4):
+                owner = f'round{round_id}:r{rank}'
+                views = layout.parameter_views(rank)
+                count = layout.parameter_bytes(rank)
+                begin, end = layout.reference_transfer_states(rank, owner + ':load', load=True)
+                finish(ledger, owner + ':load_begin', begin)
+                self.assertEqual(ledger.used(f'gpu:{rank}'), count)
+                self.assertEqual(ledger.used('cpu:0'), host_bytes)
+                self.assertTrue(all(view not in ledger.views and view + ':cpu' in ledger.views for view in views))
+                finish(ledger, owner + ':load_end', end)
+                self.assertEqual(ledger.used('cpu:0'), host_bytes - count)
+                self.assertTrue(all(view in ledger.views and view + ':cpu' not in ledger.views for view in views))
+                self.assertFalse(any(view.endswith(':loading') for view in ledger.views))
+                begin, end = layout.reference_transfer_states(rank, owner + ':unload', load=False)
+                finish(ledger, owner + ':unload_begin', begin)
+                self.assertEqual(ledger.used(f'gpu:{rank}'), count)
+                self.assertEqual(ledger.used('cpu:0'), host_bytes)
+                self.assertTrue(all(view in ledger.views and view + ':cpu' not in ledger.views for view in views))
+                finish(ledger, owner + ':unload_end', end)
+                self.assertEqual(ledger.used(f'gpu:{rank}'), 0)
+                self.assertEqual(ledger.used('cpu:0'), host_bytes)
+                self.assertTrue(all(view not in ledger.views and view + ':cpu' in ledger.views for view in views))
+                self.assertFalse(any(view.endswith(':unloading') for view in ledger.views))
+            self.assertEqual(len(ledger.allocations), len(layout.parameter_allocations()))
 
 
 @unittest.skipUnless(os.environ.get('POSTSIM_MEGATRON_PYTHON'), 'Requires real verl/Core CPU environment')

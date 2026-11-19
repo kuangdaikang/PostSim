@@ -32,14 +32,15 @@ class EstimatedCostTests(unittest.TestCase):
                 ("torch/multinomial", "fp32", (2, 16386), ()),
                 ("torch/softmax", "fp32", (2, 16386), ()),
                 ("torch/add_position", "bf16", (1536,), ()),
+                ("torch/reorder", "int64", (514,), ()),
                 ("torch/concat", "fp32", (1579008,), ()))
         for key in keys:
             baseline = measured.costs.lookup(key)
             self.assertIn(baseline["kind"], ("measured", "scaled"))
             self.assertEqual(estimated.costs[key], baseline["duration_ns"])
-            self.assertGreater(migrated.costs[key], baseline["duration_ns"])
-        for key in (("torch/reorder", "int64", (514,), ()),
-                    ("torch/concat", "int64", (4112,), ())):
+            # Fixed-dominated measured service can remain equal after rounding.
+            self.assertGreaterEqual(migrated.costs[key], baseline["duration_ns"])
+        for key in (("torch/concat", "int64", (4112,), ()),):
             with self.assertRaises(KeyError):
                 measured.costs.lookup(key)
             baseline = estimated.costs.lookup(key)

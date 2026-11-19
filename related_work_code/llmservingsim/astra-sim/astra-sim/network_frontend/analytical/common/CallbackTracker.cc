@@ -5,6 +5,7 @@ LICENSE file in the root directory of this source tree.
 
 #include "common/CallbackTracker.hh"
 #include <cassert>
+#include <iterator>
 
 using namespace AstraSimAnalytical;
 
@@ -60,7 +61,7 @@ CallbackTrackerEntry* CallbackTracker::create_new_entry(
     return &(entry->second);
 }
 
-void CallbackTracker::pop_entry(const int tag,
+bool CallbackTracker::pop_entry(const int tag,
                                 const int src,
                                 const int dest,
                                 const ChunkSize chunk_size,
@@ -79,5 +80,11 @@ void CallbackTracker::pop_entry(const int tag,
     assert(entry != tracker.end());  // entry must exist
 
     // erase entry from the tracker
-    tracker.erase(entry);
+    const auto next = tracker.erase(entry);
+    const auto same_transfer = [&](const Key& other) {
+        return std::get<0>(other) == tag && std::get<1>(other) == src &&
+               std::get<2>(other) == dest && std::get<3>(other) == chunk_size;
+    };
+    return (next == tracker.end() || !same_transfer(next->first)) &&
+           (next == tracker.begin() || !same_transfer(std::prev(next)->first));
 }

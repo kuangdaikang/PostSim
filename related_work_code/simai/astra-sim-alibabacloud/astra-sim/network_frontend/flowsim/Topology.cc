@@ -3,6 +3,7 @@
 #include <iostream>
 #include <limits>
 #include <set>
+#include <unordered_set>
 #include <cmath> // Required for std::isfinite
 #include <algorithm> // Required for std::find
 #include <iomanip> // Required for std::fixed and std::setprecision
@@ -31,19 +32,19 @@ Topology::Topology(int devices_count, int npus_count) noexcept
 }
 
 Topology::~Topology() {
-    for (Chunk* chunk : active_chunks) {
-        event_queue->cancel_event(chunk->get_completion_event_id());
-    }
+    event_queue->cancel_event(completion_event_id_);
     event_queue->cancel_event(batch_timeout_event_id_);
 }
 
 void Topology::advance_active_chunks() {
     const auto now = event_queue->get_current_time();
+    if (now == last_advance_time_) return;
     for (Chunk* chunk : active_chunks) {
         const auto elapsed = now - chunk->get_transmission_start_time();
         chunk->update_remaining_size(elapsed * chunk->get_rate());
         chunk->set_transmission_start_time(now);
     }
+    last_advance_time_ = now;
 }
 
 int Topology::get_devices_count() const noexcept {
@@ -82,8 +83,7 @@ void Topology::send(std::unique_ptr<Chunk> chunk) noexcept {
     active_chunks_ptrs.push_back(std::move(chunk));
     Chunk* chunk_ptr = active_chunks_ptrs.back().get();
     
-    // Set topology reference and start time
-    chunk_ptr->set_topology(this);
+    // Set the transmission start time
     chunk_ptr->set_transmission_start_time(event_queue->get_current_time());
     
     // Add to simulation (this will calculate rates and schedule completion)
@@ -114,81 +114,54 @@ std::shared_ptr<Device> Topology::get_device(int index) {
 
 void Topology::update_link_states() {
     if (active_links.empty()) return;
-
-    // Reset all flow rates before recalculation
-    for (Chunk* chunk : active_chunks) {
-        chunk->set_rate(0.0);
+    struct LinkShare {
+        Link* link;
+        double remaining_bandwidth;
+        size_t unfixed_count;
+    };
+    std::vector<LinkShare> shares;
+    shares.reserve(active_links.size());
+    for (const auto& key : active_links) {
+        Link* link = link_map.at(key).get();
+        link->allocation_index = shares.size();
+        shares.push_back({link, link->get_bandwidth(), link->active_chunks.size()});
     }
-
-    std::set<Chunk*> fixed_chunks;
-    
-    // Progressive filling: iteratively fix flows on bottleneck links
-    while (fixed_chunks.size() < active_chunks.size()) {
-        double min_fair_rate = std::numeric_limits<double>::max();
-        std::pair<DeviceId, DeviceId> bottleneck_link;
-        
-        // Find the link with minimum fair share among unfixed flows
-        for (const auto& link_key : active_links) {
-            double fair_rate = calculate_bottleneck_rate(link_key, fixed_chunks);
-            if (fair_rate < min_fair_rate && fair_rate > 0 && std::isfinite(fair_rate)) {
-                min_fair_rate = fair_rate;
-                bottleneck_link = link_key;
+    const uint64_t epoch = ++rate_update_epoch_;
+    size_t fixed_count = 0;
+    std::vector<size_t> bottleneck_links;
+    bottleneck_links.reserve(shares.size());
+    while (fixed_count < active_chunks.size()) {
+        double rate = std::numeric_limits<double>::max();
+        bottleneck_links.clear();
+        // Link states are in lexicographic key order. A contiguous scalar scan
+        // avoids maintaining stale heap entries as shared constraints change.
+        for (size_t index = 0; index < shares.size(); ++index) {
+            const auto& share = shares[index];
+            if (share.unfixed_count == 0) continue;
+            const double candidate = share.remaining_bandwidth / share.unfixed_count;
+            if (candidate < rate) {
+                rate = candidate;
+                bottleneck_links.clear();
+                bottleneck_links.push_back(index);
+            } else if (candidate == rate) {
+                bottleneck_links.push_back(index);
             }
         }
-        
-        // Safety check - if no valid rate found, this indicates a serious bug
-        if (min_fair_rate == std::numeric_limits<double>::max() || min_fair_rate <= 0) {
-            std::cerr << "[FLOWSIM ERROR] No valid bottleneck rate found! Active chunks: " 
-                      << active_chunks.size() << ", Fixed chunks: " << fixed_chunks.size() 
-                      << ", Active links: " << active_links.size() << std::endl;
-            
-            // Debug: Print link states
-            for (const auto& link_key : active_links) {
-                auto link_it = link_map.find(link_key);
-                if (link_it != link_map.end()) {
-                    std::cerr << "  Link " << link_key.first << "->" << link_key.second 
-                              << ": BW=" << link_it->second->get_bandwidth() 
-                              << ", Active chunks=" << link_it->second->active_chunks.size() << std::endl;
+        assert(!bottleneck_links.empty() && rate > 0 && std::isfinite(rate));
+        for (size_t index : bottleneck_links) {
+            for (Chunk* chunk : shares[index].link->active_chunks) {
+                if (chunk->is_rate_fixed(epoch)) continue;
+                chunk->mark_rate_fixed(epoch);
+                chunk->set_rate(rate);
+                ++fixed_count;
+                for (Link* link : chunk->get_active_links()) {
+                    auto& share = shares[link->allocation_index];
+                    share.remaining_bandwidth -= rate;
+                    --share.unfixed_count;
                 }
             }
-            
-            // This is a bug - should not happen in correct max-min implementation
-            assert(false && "Max-min algorithm failed to find valid rates");
-        }
-        
-        // Fix all unfixed flows on the bottleneck link to this rate
-        bool fixed_any = false;
-        int flows_fixed_this_round = 0;
-        for (Chunk* chunk : link_map[bottleneck_link]->active_chunks) {
-            if (fixed_chunks.find(chunk) == fixed_chunks.end()) {
-                chunk->set_rate(min_fair_rate);
-                fixed_chunks.insert(chunk);
-                fixed_any = true;
-                flows_fixed_this_round++;
-            }
-        }
-        if (!fixed_any) {
-            break;
         }
     }
-}
-
-// Helper: fair share a link would provide to each still-unfixed chunk
-double Topology::calculate_bottleneck_rate(const std::pair<DeviceId, DeviceId>& link,
-                                           const std::set<Chunk*>& fixed_chunks) {
-    double remaining_bandwidth = link_map[link]->get_bandwidth();
-    int unfixed_chunks_count = 0;  // Fixed: renamed to avoid variable shadowing
-
-    for (Chunk* chunk : link_map[link]->active_chunks) {
-        if (fixed_chunks.find(chunk) == fixed_chunks.end()) {
-            ++unfixed_chunks_count;  // Fixed: use the renamed variable
-        } else {
-            // This flow's rate is already fixed; subtract its share.
-            remaining_bandwidth -= chunk->get_rate();
-        }
-    }
-
-    return unfixed_chunks_count > 0 ? remaining_bandwidth / unfixed_chunks_count : std::numeric_limits<double>::max();
 }
 
 double Topology::calculate_path_latency(Chunk* chunk) {
@@ -218,9 +191,6 @@ double Topology::calculate_path_latency(Chunk* chunk) {
 void Topology::add_chunk_to_links(Chunk* chunk) {
     // Settle service at the old rates before admitting a new flow.
     advance_active_chunks();
-    
-    // Set topology reference for callback
-    chunk->set_topology(this);
     
     // Add to active chunks list
     active_chunks.push_back(chunk);
@@ -257,34 +227,12 @@ void Topology::associate_chunk_with_links(Chunk* chunk) {
             active_links.insert(link_key);
             
             // Track link for efficient removal
-            chunk->add_active_link_key(link_key);
+            chunk->add_active_link(link_map[link_key].get(), link_key);
         }
         
         hop_count++;
     }
 }
-
-void Topology::remove_chunk_from_links(Chunk* chunk) {
-    // Use the recorded link keys for efficient O(k) removal where k is the number of links the chunk is on
-    const auto& link_keys = chunk->get_active_link_keys();
-    
-    for (const auto& link_key : link_keys) {
-        auto link_it = link_map.find(link_key);
-        if (link_it != link_map.end() && link_it->second != nullptr) {
-            auto& active_chunks = link_it->second->active_chunks;
-            active_chunks.remove(chunk);
-            
-            // If link is now empty, remove from active_links
-            if (active_chunks.empty()) {
-                active_links.erase(link_key);
-            }
-        }
-    }
-    
-    // Completion processing recalculates rates after releasing all finished flows.
-}
-
-
 
 // Batching Implementation (Performance Optimization)
 
@@ -304,9 +252,8 @@ void Topology::process_batch_of_chunks() {
     // Process all pending chunks in this temporal batch
     
     for (Chunk* chunk : pending_chunks_) {
-        // Set topology reference and start time
-        chunk->set_topology(this);
-        chunk->set_transmission_start_time(current_time);
+        // Set the transmission start time
+            chunk->set_transmission_start_time(current_time);
         // Add to active chunks list
         active_chunks.push_back(chunk);
         
@@ -337,49 +284,25 @@ void Topology::batch_timeout_callback(void* arg) noexcept {
 
 // Schedule only the next minimal-completion set among active chunks.
 void Topology::schedule_next_min_completion_set() {
-    if (active_chunks.empty()) {
-        return;
-    }
+    event_queue->cancel_event(completion_event_id_);
+    completion_event_id_ = 0;
+    if (active_chunks.empty()) return;
     const auto current_time = event_queue->get_current_time();
-
-    // Cancel any pre-existing completion events to avoid duplicates
-    for (Chunk* chunk : active_chunks) {
-        if (chunk->get_completion_event_id() > 0) {
-            event_queue->cancel_event(chunk->get_completion_event_id());
-            chunk->set_completion_event_id(0);
-        }
-    }
-
-    // Find minimal completion time among all active chunks
     uint64_t min_completion_time = std::numeric_limits<uint64_t>::max();
-    std::vector<Chunk*> min_chunks;
-
     for (Chunk* chunk : active_chunks) {
-        double rate = chunk->get_rate();
-        if (rate <= 0) {
-            assert(false && "Invalid rate when scheduling next completion");
-        }
-        double remaining_size = chunk->get_remaining_size();
-        double transmission_time = remaining_size / rate;
+        const double rate = chunk->get_rate();
+        assert(rate > 0 && "Invalid rate when scheduling next completion");
+        const double transmission_time = chunk->get_remaining_size() / rate;
         // Complete serialization here. The bridge adds route/ACK latency after
-        // releasing link capacity. Ceil retains service at fractional byte rates.
-        uint64_t completion_time = current_time + static_cast<uint64_t>(std::ceil(transmission_time));
-
-        if (completion_time < min_completion_time) {
-            min_completion_time = completion_time;
-            min_chunks.clear();
-            min_chunks.push_back(chunk);
-        } else if (completion_time == min_completion_time) {
-            min_chunks.push_back(chunk);
-        }
+        // releasing capacity. Ceil retains service at fractional byte rates.
+        const uint64_t completion_time = current_time +
+            static_cast<uint64_t>(std::ceil(transmission_time));
+        min_completion_time = std::min(min_completion_time, completion_time);
     }
-
-    // Schedule only those chunks that complete at the minimal time
-    for (Chunk* chunk : min_chunks) {
-        auto* chunk_ptr = static_cast<void*>(chunk);
-        EventId event_id = event_queue->schedule_event(min_completion_time, chunk_completion_callback, chunk_ptr);
-        chunk->set_completion_event_id(event_id);
-    }
+    // The first callback already releases every flow completed at this time.
+    // One topology event replaces the otherwise immediately cancelled copies.
+    completion_event_id_ = event_queue->schedule_event(
+        min_completion_time, chunk_completion_callback, this);
 }
 
 // RESTORED: Working temporal batching that gave correct ~3μs FCT results
@@ -406,12 +329,13 @@ void Topology::send_with_batching(std::unique_ptr<Chunk> chunk) noexcept {
 // Release every flow serialized at this time before invoking user callbacks.
 // Callbacks may immediately submit dependent flows into this same topology.
 void Topology::chunk_completion_callback(void* arg) noexcept {
-    Chunk* chunk = static_cast<Chunk*>(arg);
-    Topology* topology = chunk->get_topology();
-    chunk->set_completion_event_id(0);
+    Topology* topology = static_cast<Topology*>(arg);
+    topology->completion_event_id_ = 0;
     topology->advance_active_chunks();
 
     std::list<std::unique_ptr<Chunk>> completed;
+    std::unordered_set<Chunk*> completed_chunks;
+    std::set<std::pair<DeviceId, DeviceId>> released_links;
     for (auto it = topology->active_chunks_ptrs.begin();
          it != topology->active_chunks_ptrs.end();) {
         Chunk* candidate = it->get();
@@ -419,12 +343,23 @@ void Topology::chunk_completion_callback(void* arg) noexcept {
             ++it;
             continue;
         }
-        topology->event_queue->cancel_event(candidate->get_completion_event_id());
-        candidate->set_completion_event_id(0);
-        topology->remove_chunk_from_links(candidate);
-        topology->active_chunks.remove(candidate);
+        completed_chunks.insert(candidate);
+        for (const auto& key : candidate->get_active_link_keys())
+            released_links.insert(key);
         auto done = it++;
         completed.splice(completed.end(), topology->active_chunks_ptrs, done);
+    }
+    // Remove this completion batch in one pass per list. Deleting each flow
+    // separately rescanned the same shared links quadratically for collectives.
+    auto is_completed = [&](Chunk* active) {
+        return completed_chunks.find(active) != completed_chunks.end();
+    };
+    auto& active = topology->active_chunks;
+    active.erase(std::remove_if(active.begin(), active.end(), is_completed), active.end());
+    for (const auto& key : released_links) {
+        auto& chunks = topology->link_map.at(key)->active_chunks;
+        chunks.erase(std::remove_if(chunks.begin(), chunks.end(), is_completed), chunks.end());
+        if (chunks.empty()) topology->active_links.erase(key);
     }
     topology->update_link_states();
     topology->schedule_next_min_completion_set();

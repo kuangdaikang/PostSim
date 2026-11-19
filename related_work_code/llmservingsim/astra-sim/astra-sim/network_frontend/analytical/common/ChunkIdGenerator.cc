@@ -63,3 +63,15 @@ int ChunkIdGenerator::create_recv_chunk_id(
     entry->second.increment_recv_id();
     return entry->second.get_recv_id();
 }
+
+void ChunkIdGenerator::retire_if_matched(
+    const int tag,
+    const int src,
+    const int dest,
+    const ChunkSize chunk_size) noexcept {
+    const auto entry = chunk_id_map.find(std::make_tuple(tag, src, dest, chunk_size));
+    if (entry != chunk_id_map.end() &&
+        entry->second.get_send_id() == entry->second.get_recv_id()) {
+        chunk_id_map.erase(entry);
+    }
+}

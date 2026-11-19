@@ -2,6 +2,7 @@
 from collections import defaultdict
 from copy import deepcopy
 import importlib.util
+import math
 import os
 from pathlib import Path
 import subprocess
@@ -13,9 +14,9 @@ from postsim.backends.astra import NativeAstraBackend
 from postsim.backends.simai import SimAISimulation
 from postsim.backends.simai_dag import SimAIDagBackend
 from postsim.backends.synchronous import SynchronousBackends
-from postsim.contracts import ExecutionPlan, Operation
-from postsim.megatron import MegatronForwardModel, MegatronOperatorWorkload, MegatronTrainingModel
-from postsim.megatron_publication import MegatronPublicationModel, _load_numel, _units
+from postsim.contracts import Command, ExecutionPlan, Operation
+from postsim.megatron import MegatronForwardModel, MegatronOperatorWorkload, MegatronTrainingModel, _bind_role
+from postsim.megatron_publication import MegatronPublicationModel, _load_numel, _units, megatron_publication_cost_keys
 from postsim.megatron_state import parameter_layout
 from postsim.models import RoleModels
 from postsim.policy import SyncControllerRoles
@@ -29,7 +30,8 @@ def source(moe):
     for kind, members, strategy in (
         ('tp', [(0,1),(2,3)], 'tp'), ('dp', [(0,2),(1,3)], 'dp'),
         ('ep', [(0,2),(1,3)] if moe else [(r,) for r in range(4)], 'ep'),
-        ('expert_dp', [(r,) for r in range(4)] if moe else [(0,2),(1,3)], 'dp_ep')):
+        ('expert_dp', [(r,) for r in range(4)] if moe else [(0,2),(1,3)], 'dp_ep'),
+        ('tp_ep', [(0,1,2,3)] if moe else [(0,1),(2,3)], 'tp')):
         for i, ranks in enumerate(members):
             name = f'actor.{kind}{i}'
             groups[name], strategies[name] = ranks, strategy
@@ -40,7 +42,8 @@ def source(moe):
         by_rank=by_rank, replicas=[(0,1),(2,3)])
     model = dict(model_type='qwen3_moe' if moe else 'qwen3', hidden_size=16, intermediate_size=32,
         layers=1, attention_heads=4, kv_heads=2, head_dim=4, vocab_size=32, padded_vocab_size=64,
-        experts=4 if moe else 0, top_k=2, qk_norm=True, head={'kind':'language','bias':False})
+        experts=4 if moe else 0, top_k=2, qk_norm=True, calculate_per_token_loss=False,
+        head={'kind':'language','bias':False})
     model.update(parameter_layout(model, parallel))
     ranks = small_source()['steps'][0]['ranks']
     for replica, entry in enumerate(ranks):
@@ -52,6 +55,7 @@ def source(moe):
             batch['execution_tokens'] = batch['tokens']
             batch['response_tokens'] = batch['max_response_length'] = batch['tokens']-4
     return dict(engine='megatron',component='actor',ranks=4,algorithm='grpo',reference=True,
+        transfer_paths={str(r): [f'pcie{r}'] for r in range(4)},
         model=model,parallel=parallel,settings=dict(use_distributed_optimizer=True,
             gradient_checkpointing=False,use_kl_loss=True,temperature=0.7,
             state_dtypes=dict(parameter='bf16',gradient='fp32',master='fp32',exp_avg='fp32',exp_avg_sq='fp32'),
@@ -64,6 +68,90 @@ def source(moe):
 
 
 class MegatronGraphTests(unittest.TestCase):
+    def test_publication_preserves_individual_hf_copies_and_direct_ipc(self):
+        data = source(True)
+        data['publication']['bucket_bytes'] = 256
+        outputs = [o for unit in _units(data) for o in unit['outputs']]
+        weight = sum(_load_numel(data,o,0,storage=True) for o in outputs)*2
+        costs = {key: key[2][0]*2+1 for key in megatron_publication_cost_keys(data)}
+        model = MegatronPublicationModel(data,costs,'synthetic',
+            residency=RolloutResidency(tuple(range(4)),weight,40000),operator_submit_ns=1000)
+        plan, = model.prepare(Command('round0.publish','publish',0,(),0),None,None)
+        for rank in range(4):
+            operations = [op for op in plan.operations if op.rank == rank]
+            packs = [op for op in operations if '/pack' in op.operation_id and op.kind == 'compute']
+            loads = [op for op in operations if '/load' in op.operation_id and op.kind == 'compute']
+            self.assertEqual(len(packs),sum(math.prod(o['shape'])*2 <= 256 for o in outputs))
+            self.assertEqual(len(loads),sum(_load_numel(data,o,rank)>0 for o in outputs))
+            self.assertEqual(sum(op.duration_ns for op in loads),
+                sum(count*2+1 for o in outputs if (count:=_load_numel(data,o,rank))))
+            self.assertEqual(len([op for op in operations if '/load_submit' in op.operation_id]),len(loads))
+            self.assertTrue(any('/load_direct' in op.operation_id for op in loads))
+            # Large IPC tensors alias existing source/gather storage.
+            self.assertFalse(any(':direct' in name for op in operations if op.state
+                for name,_,_ in op.state.memory))
+
+    def test_moe_dispatch_waits_for_metadata_without_stalling_permutation(self):
+        work = MegatronOperatorWorkload(source(True))
+        tasks = work.tasks(0)
+        operations = _bind_role(tasks, defaultdict(lambda: 1000), CONTROL_PRESETS_NS['preparation'])
+        by_id = {op.operation_id: op for op in operations}
+        def ancestors(identity):
+            pending, found = list(by_id[identity].depends_on), set()
+            while pending:
+                identity = pending.pop()
+                if identity not in found:
+                    found.add(identity)
+                    pending.extend(by_id[identity].depends_on)
+            return found
+        for count in (t for t in tasks if t.task_id.endswith('/routing_counts')):
+            self.assertEqual(work.parallel['groups'][count.communication_group], (0, 1, 2, 3))
+            self.assertEqual(count.communication_bytes, 4 * 8)
+            prefix = count.task_id.rsplit('/', 1)[0]
+            metadata = [t for t in tasks if t.kind == 'transfer' and t.task_id.startswith(prefix + '/metadata/')]
+            self.assertEqual(sum(t.memory_bytes for t in metadata), 8 * (2 + 2*2 + 2))
+            self.assertIn(count.task_id, metadata[0].depends_on)
+            self.assertTrue(all(previous.task_id in current.depends_on for previous, current in zip(metadata, metadata[1:])))
+            # Permutation has been submitted before the CPU waits for the copies.
+            self.assertNotIn(prefix + '/metadata_ready', ancestors(prefix + '/permute'))
+            dispatch_parents = ancestors(prefix + '/dispatch')
+            self.assertTrue({t.task_id for t in metadata} <= dispatch_parents)
+            self.assertIn(prefix + '/metadata_ready', dispatch_parents)
+        by_id = {op.operation_id: op for op in _bind_role(tasks, defaultdict(lambda: 1000), None)}
+        self.assertTrue(all(op.duration_ns == 0 for op in by_id.values() if op.kind == 'host'))
+        for count in (t for t in tasks if t.task_id.endswith('/routing_counts')):
+            prefix = count.task_id.rsplit('/', 1)[0]
+            self.assertIn(prefix + '/metadata_ready', ancestors(prefix + '/dispatch'))
+
+    def test_forward_counts_and_synchronous_reference_copy_submission(self):
+        data = source(True)
+        data['settings']['reference_param_offload'] = True
+        work = MegatronOperatorWorkload(data)
+        tasks = work.forward_tasks(0, 'reference')
+        operations = _bind_role(tasks, defaultdict(lambda: 1000), CONTROL_PRESETS_NS['preparation'])
+        by_id = {op.operation_id: op for op in operations}
+        for rank in range(4):
+            local = [t for t in tasks if t.rank == rank]
+            self.assertEqual(len([t for t in local if t.task_id.endswith('/batch_tokens')]), 1)
+            for direction in ('load', 'unload'):
+                copies = [t for t in local if t.kind == 'transfer' and f'/reference/{direction}/parameter' in t.task_id]
+                for previous, current in zip(copies, copies[1:]):
+                    host = by_id[current.task_id + '/host_submit']
+                    if direction == 'unload':
+                        self.assertEqual(host.depends_on, (previous.task_id + '/ready',))
+                        self.assertIn(previous.task_id, by_id[previous.task_id + '/ready'].depends_on)
+                    else:
+                        self.assertEqual(host.depends_on, (previous.task_id + '/host_submit',))
+                self.assertTrue(all(by_id[t.task_id + '/host_submit'].duration_ns ==
+                    CONTROL_PRESETS_NS['preparation']['operator_submit'] for t in copies))
+            self.assertEqual(len([t for t in local if t.kind == 'host' and t.kernel == 'reference_copy_prepare']), 2)
+        old = work.forward_tasks(0, 'old_log_prob')
+        for rank in range(4):
+            local = [t for t in old if t.rank == rank]
+            microbatches = len(data['forwards'][0]['ranks'][rank // 2]['micro_batches'])
+            self.assertEqual(len([t for t in local if '/entropy_' in t.task_id]), 3 * microbatches)
+            self.assertEqual(len([t for t in local if t.task_id.endswith('/logits_clone')]), microbatches)
+
     def test_frozen_vision_features_survive_until_language_consumers(self):
         data = source(False)
         data['model'].update(model_type='qwen3_vl', vision_config=dict(hidden_size=8, intermediate_size=16,

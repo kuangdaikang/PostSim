@@ -59,12 +59,12 @@ class NcclFlowModel : public Algorithm {
 
   std::map<int, int> indegree_mapping; 
   std::map<int, int> inprocessing_indegree; 
-  std::map<int, int>* zero_latency_packets;
-  std::map<int, int>* non_zero_latency_packets;
+  std::map<int, int>* zero_latency_packets = nullptr;
+  std::map<int, int>* non_zero_latency_packets = nullptr;
   MockNccl::FlowModels _flow_models; 
   uint32_t m_channels;
   uint32_t len_channel;
-  MockNccl::NcclQps* pQps;
+  MockNccl::NcclQps* pQps = nullptr;
   int m_algorithm;   // NCCL algorithm (RING/TREE/NVLS/PAT), carried to flowTag for send_lat bucketing
   int m_protocol;    // NCCL protocol (LL/LL128/Simple), carried to flowTag for send_lat bucketing
   std::condition_variable judge_exit_cv;
@@ -72,7 +72,11 @@ class NcclFlowModel : public Algorithm {
   std::mutex judge_mutex;
   std::atomic<bool> judge_exit_flag;
   NcclFlowModel(){};
-  ~NcclFlowModel(){};
+  ~NcclFlowModel() override {
+    delete pQps;
+    delete zero_latency_packets;
+    delete non_zero_latency_packets;
+  }
 
   NcclFlowModel(
       ComType type,

@@ -2,6 +2,10 @@ hardware: NVIDIA H200
 written_by: PostSim DAC2027 remote H200 input preparation
 note: H200 SXM published NVSwitch per-GPU one-direction port. Actual physical graph shares this port across peers. No NVL NV6 fitted collective curves are reused.
 defaults:
+  endpoint_delay_ns:
+    value: 2500
+    source: user_selected_engineering_parameter
+    unit: ns
   link_bw:
     value: 419.09515857696533
     source: specification

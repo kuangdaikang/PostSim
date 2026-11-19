@@ -141,6 +141,8 @@ namespace MockNccl {
     static bool detailed_dump_header_written;
     std::shared_ptr<void> getFlowModels(GroupType type , int rank, AstraSim::ComType op,uint64_t data_size,int layer_num,State loopstate);
    private:
+    // Explicit DAG collectives have one unique invocation per layer number.
+    bool consume_flow_models = false;
     void dumpDetailedFlowModels(const std::string& coll_name, AstraSim::ComType op, uint64_t data_size, const std::map<int,std::shared_ptr<FlowModels>>& rank2flows, const struct ncclInfo* info);
     std::map<int,std::shared_ptr<FlowModels>> genFlowModels(GroupType type , int rank, AstraSim::ComType op,uint64_t data_size);
     std::map<int,std::shared_ptr<FlowModels>> genPATFlowModels(GroupType type, int rank, AstraSim::ComType op, uint64_t data_size);

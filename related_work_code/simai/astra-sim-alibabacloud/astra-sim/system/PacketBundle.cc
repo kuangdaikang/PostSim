@@ -89,9 +89,12 @@ void PacketBundle::call(EventType event, CallData* data) {
     packet->ready_time = current;
   }
   #endif
-  BasicEventHandlerData* ehd = new BasicEventHandlerData(channel_id, flow_id);
   if(channel_id == -1) stream->call(EventType::General, data);
-  else stream->call(EventType::NCCL_General, ehd);
+  else {
+    BasicEventHandlerData ehd(channel_id, flow_id);
+    stream->call(EventType::NCCL_General, &ehd);
+    delete static_cast<SharedBusStat*>(data);
+  }
   delete this;
 }
 } // namespace AstraSim

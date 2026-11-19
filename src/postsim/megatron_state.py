@@ -144,26 +144,27 @@ class MegatronStorageLayout:
     def parameter_bytes(self, rank):
         return sum(info["buffer_numel"] for info in self.by_rank[rank].values()) * self.state_bytes["parameter"]
 
-    def reference_load(self, rank, owner):
-        memory, bindings = [], []
-        views = self.parameter_views(rank)
+    def reference_transfer_states(self, rank, owner, *, load):
+        """Reserve category storage, then publish it after all copies complete."""
+        memory, bindings, sources, temporary, aliases, devices = [], [], [], [], [], []
+        source_device, target_device = ("cpu:0", f"gpu:{rank}") if load else (f"gpu:{rank}", "cpu:0")
         for category, info in self.by_rank[rank].items():
             view = self.view(rank, "parameter", category)
-            allocation = owner + ":" + view
-            memory.append((allocation, f"gpu:{rank}", info["buffer_numel"] * self.state_bytes["parameter"]))
-            bindings.append((view, allocation))
-        cpu = tuple(view + ":cpu" for view in views)
-        return NodeState(memory=tuple(memory), read_views=cpu, write_views=cpu, completed_bindings=tuple(bindings),
-                         required_devices=tuple((view, "cpu:0") for view in cpu), released_views=cpu)
-
-    def reference_unload(self, rank):
-        views = self.parameter_views(rank)
-        memory = tuple((self.view(rank, "parameter", category) + ":cpu", "cpu:0",
-                        info["buffer_numel"] * self.state_bytes["parameter"])
-                       for category, info in self.by_rank[rank].items())
-        return NodeState(memory=memory, write_views=views, released_views=views,
-                         completed_bindings=tuple((allocation, allocation) for allocation, _, _ in memory),
-                         required_devices=tuple((view, f"gpu:{rank}") for view in views))
+            source, target = (view + ":cpu", view) if load else (view, view + ":cpu")
+            pending = target + (":loading" if load else ":unloading")
+            allocation = owner + ":" + target
+            memory.append((allocation, target_device, info["buffer_numel"] * self.state_bytes["parameter"]))
+            bindings.append((pending, allocation))
+            sources.append(source)
+            temporary.append(pending)
+            aliases.append((target, pending))
+            devices.append((source, source_device))
+        begin = NodeState(memory=tuple(memory), read_views=tuple(sources),
+            completed_bindings=tuple(bindings), required_devices=tuple(devices))
+        end = NodeState(write_views=tuple(sources + temporary), completed_aliases=tuple(aliases),
+            required_devices=tuple(devices + [(view, target_device) for view in temporary]),
+            released_views=tuple(sources + temporary))
+        return begin, end
 
     def optimizer_initialization(self, rank, owner):
         memory, bindings = [], []

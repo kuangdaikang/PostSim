@@ -590,6 +590,8 @@ bool NcclFlowModel::ready(int channel_id, int flow_id) {
           &rcv_req,
           &Sys::handleEvent,
           ehd);
+    } else {
+      delete ehd;
     }
   }
   sim_request snd_req;
@@ -725,6 +727,8 @@ bool NcclFlowModel::phy_ready(int channel_id,int flow_id) {
           &rcv_req,
           &Sys::handleEvent,
           ehd);
+    } else {
+      delete ehd;
     }
   }
   sim_request snd_req;

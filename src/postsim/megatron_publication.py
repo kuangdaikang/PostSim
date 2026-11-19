@@ -1,8 +1,8 @@
 """Naive Megatron-Bridge export and colocated vLLM weight publication.
 
 Bridge conversion units gather within training TP/EP, never across dense DP.
-The IPC path packs conversion units into bounded BF16 buckets. This is a
-conversion-unit approximation of the upstream per-HF-tensor bucket boundary.
+The IPC path packs individual HF tensors into bounded BF16 buckets and loads
+each destination parameter separately.
 """
 import math
 
@@ -49,25 +49,16 @@ def _load_numel(source, output, rank, *, storage=False):
 
 def megatron_publication_cost_keys(source):
     keys = set()
-    pending = [0] * source['ranks']
-    pending_bytes = 0
     bucket = source['publication']['bucket_bytes']
-    def flush():
-        nonlocal pending_bytes
-        keys.update(('tensor_copy', 'bf16', (count,), ()) for count in pending if count)
-        pending[:] = [0] * len(pending)
-        pending_bytes = 0
     for unit in _units(source):
-        count = unit['full_numel']
-        if pending_bytes and pending_bytes + count * 2 > bucket:
-            flush()
-        keys.add(('tensor_copy', 'bf16', (count,), ()))
-        for rank in range(source['ranks']):
-            pending[rank] += sum(_load_numel(source, output, rank) for output in unit['outputs'])
-        pending_bytes += count * 2
-        if pending_bytes >= bucket:
-            flush()
-    flush()
+        for output in unit['outputs']:
+            count = math.prod(output['shape'])
+            if count * 2 <= bucket:
+                keys.add(('tensor_copy', 'bf16', (count,), ()))
+            for rank in range(source['ranks']):
+                load = _load_numel(source, output, rank)
+                if load:
+                    keys.add(('tensor_copy', 'bf16', (load,), ()))
     return tuple(sorted(keys))
 
 
@@ -142,21 +133,21 @@ class MegatronPublicationModel:
         bucket=prefix+':bucket'
         host('allocate_bucket',durations['publication_bucket_prepare'],NodeState(
             memory=((bucket,device,self.bucket_bytes),),completed_bindings=((bucket,bucket),)))
-        pending_bytes,pending_load=0,0
+        pending_bytes,pending=0,[]
         def flush():
-            nonlocal pending_bytes,pending_load,sequence
+            nonlocal pending_bytes,pending,sequence
             if not pending_bytes:
                 return
             host(f'ipc_dispatch{sequence}',durations['publication_ipc_dispatch'])
-            # The bound serving parameter view is initialized when weights wake.
             weight=self.residency.weight_views[rank]
-            compute(f'load{sequence}',pending_load,NodeState(read_views=(bucket,),write_views=(weight,)))
+            for index,count in pending:
+                if count:
+                    host(f'load_submit{index}',self.submit_ns)
+                    compute(f'load{index}',count,NodeState(read_views=(bucket,),write_views=(weight,)))
             sequence+=1
-            pending_bytes=pending_load=0
+            pending_bytes,pending=0,[]
         for index,unit in enumerate(_units(self.source)):
             count=unit['full_numel']
-            if pending_bytes and pending_bytes+count*2>self.bucket_bytes:
-                flush()
             host(f'export_submit{index}',self.submit_ns)
             view=None
             if unit['tp_sharded'] and p['tp']>1:
@@ -170,29 +161,33 @@ class MegatronPublicationModel:
                     memory=((view,device,count*2),),completed_bindings=((view,view),),
                     write_views=(old,) if old else (),released_views=(old,) if old else ()))
             read=(view,) if view else self.layout.parameter_views(rank)
-            # Export conversion/packing reads each conversion unit once. Large
-            # units use a transient direct IPC tensor rather than a larger pool.
-            direct=count*2>self.bucket_bytes
-            direct_view=prefix+f':direct{index}'
-            state=NodeState(read_views=() if view else read,write_views=(view,bucket) if view else (bucket,),
-                released_views=(view,) if view else (),
-                memory=((direct_view,device,count*2),) if direct else (),
-                completed_bindings=((direct_view,direct_view),) if direct else ())
-            compute(f'pack{index}',count,state)
-            load=sum(_load_numel(self.source,o,rank) for o in unit['outputs'])
-            if direct:
-                host(f'ipc_direct{index}',durations['publication_ipc_dispatch'])
-                if load:
-                    compute(f'load_direct{index}',load,NodeState(write_views=(direct_view,self.residency.weight_views[rank]),released_views=(direct_view,)))
-                else:
-                    host(f'release_direct{index}',self.submit_ns,NodeState(write_views=(direct_view,),released_views=(direct_view,)))
-            else:
-                pending_bytes+=count*2
-                pending_load+=load
-                if pending_bytes>=self.bucket_bytes:
+            for output_index,output in enumerate(unit['outputs']):
+                identity=f'{index}_{output_index}'
+                count=math.prod(output['shape'])
+                if pending_bytes and pending_bytes+count*2>self.bucket_bytes:
                     flush()
-        flush()
-        host('final_empty_dispatch',durations['publication_ipc_dispatch'])
+                load=_load_numel(self.source,output,rank)
+                if count*2>self.bucket_bytes:
+                    # Oversized tensors alias their gathered/source storage;
+                    # CUDA IPC does not pack them into another allocation.
+                    host(f'ipc_direct{identity}',durations['publication_ipc_dispatch'])
+                    if load:
+                        host(f'load_submit{identity}',self.submit_ns)
+                        compute(f'load_direct{identity}',load,NodeState(
+                            read_views=read,write_views=(self.residency.weight_views[rank],)))
+                else:
+                    host(f'pack_submit{identity}',self.submit_ns)
+                    compute(f'pack{identity}',count,NodeState(read_views=read,write_views=(bucket,)))
+                    pending_bytes+=count*2
+                    pending.append((identity,load))
+            if view:
+                # Conversion outputs have been consumed or copied into the
+                # bucket; their common gather buffer can now be returned.
+                host(f'release_export{index}',0,NodeState(write_views=(view,),released_views=(view,)))
+        if pending_bytes:
+            flush()
+        else:
+            host('final_empty_dispatch',durations['publication_ipc_dispatch'])
         host('release_bucket',durations['publication_cleanup'],NodeState(write_views=(bucket,),released_views=(bucket,)))
         if leader:
             host('receiver_done_rpc',durations['publication_ipc_dispatch'])

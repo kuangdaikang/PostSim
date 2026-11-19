@@ -1,6 +1,7 @@
 """Megatron DP/TP/EP operator graphs for the native SimAI execution backend."""
 from dataclasses import dataclass, replace
 from .contracts import ExecutionPlan, NodeState, Operation
+from .costs import _CostKeyCollector, _cost_batch_signature
 from .errors import CoverageMissing, StateConflict
 from .megatron_state import MegatronStorageLayout
 from .training_state import merge_states
@@ -9,7 +10,7 @@ from .frozen_components import frozen_vision_states, vision_input_work
 from .vision import vision_graph, vision_language_keys
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class MegatronTask:
     task_id: str
     rank: int
@@ -64,13 +65,21 @@ class _Graph:
         self.comm_tails[group] = identity
         return identity
 
-    def transfer(self, name, count, path, *, after=(), state=None):
+    def transfer(self, name, count, path, *, after=(), state=None, blocking=True):
         identity = self.prefix + "/" + name
         deps = tuple(dict.fromkeys(x for x in (*after, self.compute_tail) if x))
         self.tasks.append(MegatronTask(identity, self.rank, "transfer", depends_on=deps,
             memory_bytes=count, transfer_path=tuple(path), state=state))
         self.indices[identity] = len(self.tasks) - 1
-        self.compute_tail = identity
+        if blocking:
+            self.compute_tail = identity
+        return identity
+
+    def host(self, name, *, after=(), state=None, transaction=""):
+        identity = self.prefix + "/" + name
+        self.tasks.append(MegatronTask(identity, self.rank, "host", kernel=transaction,
+            depends_on=tuple(x for x in after if x), state=state))
+        self.indices[identity] = len(self.tasks) - 1
         return identity
 
     def interval(self, first, last, name, size):
@@ -100,7 +109,7 @@ class MegatronOperatorWorkload:
             for rank in entry["physical_ranks"]:
                 g = _Graph(self.source, rank,
                     f"{self.component}/round{step['round_id']}/epoch{step['epoch_id']}/minibatch{step['minibatch_id']}/r{rank}")
-                ready = g.collective("batch_tokens", "all_reduce", 8, "dp")
+                ready = self._batch_tokens(g)
                 for micro, batch in enumerate(entry["micro_batches"]):
                     routing = self._routing(step["ranks"], micro, rank)
                     self._micro(g, micro, batch, routing, training=True, role="update", after=(ready,) if micro == 0 else ())
@@ -123,11 +132,11 @@ class MegatronOperatorWorkload:
                         path = self.source["transfer_paths"][str(rank)]
                     except KeyError as exc:
                         raise CoverageMissing(f"No reference transfer path for rank {rank}") from exc
-                    owner = g.prefix + "/reference/load"
-                    g.transfer("reference/load", layout.parameter_bytes(rank), path,
-                        state=layout.reference_load(rank, owner))
+                    self._reference_transfer(g, layout, path, load=True)
+                ready = self._batch_tokens(g)
                 for micro, batch in enumerate(entry["micro_batches"]):
-                    self._micro(g, micro, batch, self._routing(row["ranks"], micro, rank), training=False, role=role)
+                    self._micro(g, micro, batch, self._routing(row["ranks"], micro, rank), training=False,
+                        role=role, after=(ready,) if micro == 0 else ())
                 first = next(i for i, task in enumerate(g.tasks) if task.kind == "compute")
                 views = layout.parameter_views(rank)
                 g.tasks[first] = replace(g.tasks[first], state=merge_states(g.tasks[first].state,
@@ -135,11 +144,89 @@ class MegatronOperatorWorkload:
                 if layout.offloaded_reference:
                     parents = {parent for task in g.tasks for parent in task.depends_on}
                     sinks = tuple(task.task_id for task in g.tasks if task.task_id not in parents)
-                    g.transfer("reference/unload", layout.parameter_bytes(rank), path, after=sinks,
-                        state=layout.reference_unload(rank))
+                    self._reference_transfer(g, layout, path, load=False, after=sinks)
                 tasks.extend(g.tasks)
         states = frozen_vision_states(tasks, training=False, retain_fp32=True)
         return tuple(replace(t, state=merge_states(t.state, states.get(t.task_id))) for t in tasks)
+
+    def _batch_tokens(self, g):
+        ready = g.collective("batch_tokens", "all_reduce", 8, "dp", after=(g.compute_tail,))
+        ready = g.host("batch_tokens_ready", after=(ready,))
+        if self.model.get("calculate_per_token_loss", False):
+            ready = g.collective("routed_tokens", "all_reduce", 8, "dp", after=(ready,))
+            ready = g.host("routed_tokens_ready", after=(ready,))
+        return ready
+
+    def _reference_transfer(self, g, layout, path, *, load, after=()):
+        label = "reference/" + ("load" if load else "unload")
+        begin, end = layout.reference_transfer_states(g.rank, g.prefix + "/" + label, load=load)
+        ready = g.host(label + "/prepare", after=after, state=begin, transaction="reference_copy_prepare")
+        ep = self.parallel["groups"][self.parallel["by_rank"][str(g.rank)]["ep"]].index(g.rank)
+        local = self.model["experts"] // self.parallel["ep"]
+        for index, parameter in enumerate(self.model["parameter_tensors"]):
+            if parameter["expert"] is not None and not ep * local <= parameter["expert"] < (ep + 1) * local:
+                continue
+            ready = g.transfer(f"{label}/parameter{index}", parameter["numel"] * layout.state_bytes["parameter"],
+                path, after=(ready,))
+            if not load:
+                # .to('cpu') is blocking; the next call cannot be submitted yet.
+                g.host(f"{label}/parameter{index}/ready", after=(ready,))
+        # Retain category budgets, and publish only after every parameter is ready.
+        i = g.indices[ready]
+        g.tasks[i] = replace(g.tasks[i], state=end)
+        g.host(label + "/cleanup", transaction="operator_submit")
+
+    def cost_keys(self):
+        """Collect actual local work, sharing batch shapes and EP routing counts."""
+        graph, seen = _CostKeyCollector(), set()
+        rows = [(row, True, "update", index == 0) for index, row in enumerate(self.source["steps"])]
+        rows.extend((row, False, row["role"], False) for row in self.source["forwards"])
+        for row, training, role, first in rows:
+            routed, batches_by_micro = {}, {}
+            for entry in row["ranks"]:
+                for rank in entry["physical_ranks"]:
+                    graph.rank = rank
+                    for micro, batch in enumerate(entry["micro_batches"]):
+                        routing = None
+                        if self.model["experts"]:
+                            group = self.parallel["by_rank"][str(rank)]["ep"]
+                            key = micro, group
+                            if key not in routed:
+                                if micro not in batches_by_micro:
+                                    batches_by_micro[micro] = {r: item["micro_batches"][micro]
+                                        for item in row["ranks"] for r in item["physical_ranks"]}
+                                routed[key] = self._cost_routing(group, batches_by_micro[micro])
+                            routing = routed[key][rank]
+                        route_shape = tuple(routing["expert_tokens"]) if routing else ()
+                        # Sequence-parallel visual injection can differ across TP positions.
+                        tp_position = 0
+                        if self.model.get("vision_config") and self.parallel["sequence_parallel"]:
+                            members = self.parallel["groups"][self.parallel["by_rank"][str(rank)]["tp"]]
+                            tp_position = members.index(rank)
+                        signature = training, role, tp_position, route_shape, _cost_batch_signature(batch)
+                        if signature not in seen:
+                            seen.add(signature)
+                            self._micro(graph, micro, batch, routing, training=training, role=role)
+                    if training:
+                        graph.keys.update(dict.fromkeys(self._optimizer_cost_keys(rank, first=first).values()))
+        return tuple(graph.keys)
+
+    def _cost_routing(self, group, batches):
+        """EP-local expert counts only; communication matrices are not cost inputs."""
+        p, m = self.parallel, self.model
+        members, experts = p["groups"][group], m["experts"]
+        local_experts = experts // p["ep"]
+        tokens = [batches[rank]["execution_tokens"] // p["tp"] if p["sequence_parallel"]
+                  else batches[rank]["execution_tokens"] for rank in members]
+        counts = [divmod(count * m["top_k"], experts) for count in tokens]
+        result = {}
+        for index, rank in enumerate(members):
+            assignments = [sum(count + (expert < remainder) for count, remainder in counts)
+                           for expert in range(index * local_experts, (index + 1) * local_experts)]
+            result[rank] = dict(expert_tokens=[count * p["tp"] for count in assignments],
+                local_assignments=tokens[index] * m["top_k"], received=sum(assignments),
+                uniform=False, matrix=())
+        return result
 
     def _routing(self, entries, micro, rank):
         if not self.model["experts"]:
@@ -262,10 +349,20 @@ class MegatronOperatorWorkload:
         if not backward:
             g.compute(p + "/gate", "gemm_nt", (local, experts, h), after=after)
             ready = g.compute(p + "/route", "moe_route", (local, experts, topk), dtype="fp32")
-            ready = g.collective(p + "/routing_counts", "all_gather", experts * 8, "ep", after=(ready,))
+            ready = g.collective(p + "/routing_counts", "all_gather", experts * 8, "tp_ep", after=(ready,))
+            path = self.source["transfer_paths"][str(g.rank)]
+            metadata = []
+            for name, count in (("expert_counts", experts // self.parallel["ep"]),
+                    ("input_splits", self.parallel["ep"]), ("output_splits", self.parallel["ep"]),
+                    ("tp_splits", tp)):
+                metadata.append(g.transfer(p + "/metadata/" + name, count * 8, path,
+                    after=(metadata[-1] if metadata else ready,), blocking=False))
         else:
             ready = next((x for x in after if x), g.compute_tail)
         ready = g.compute(p + "/permute", "moe_permute", (local, experts, topk, h), after=(ready,))
+        if not backward:
+            # The CPU consumes splits before dispatch, while permutation stays live.
+            g.host(p + "/metadata_ready", after=metadata)
         ready = exchange("dispatch", h * 2, False, ready)
         if not backward:
             ready = exchange("probabilities", 4, False, ready)
@@ -394,31 +491,41 @@ class MegatronOperatorWorkload:
             layers.append(boundary)
         g.compute(p + "/final_norm", "rms_norm", (local, h))
         value = m["head"]["kind"] == "value"
+        output_count = local if value else t * (v // tp)
         if value:
             head = g.compute(p + "/head", "gemm_nt", (local, 1, h))
-            ready = g.collective(p + "/values_gather", "all_gather", local * 4, "tp", after=(head,)) if self.parallel["sequence_parallel"] else head
+            head_output = g.compute(p + "/head_output_cast", "gradient_cast_bf16_fp32", (output_count,), dtype="fp32")
+            ready = g.collective(p + "/values_gather", "all_gather", local * 4, "tp", after=(head_output,)) if self.parallel["sequence_parallel"] else head_output
         else:
             head = self._column_forward(g, p + "/head", t, v, h, after=(g.compute_tail,))
-            if self.settings["temperature"] != 1:
-                g.compute(p + "/temperature", "temperature_scale", (t, v // tp))
-            ready = g.compute(p + "/logprob", "vocab_parallel_cross_entropy", (t, v // tp))
+            # Float16Module returns FP32 logits; the value head casts locally
+            # before gathering. Both paths retain BF16 GEMMs and gradients.
+            head_output = g.compute(p + "/head_output_cast", "gradient_cast_bf16_fp32", (output_count,), dtype="fp32")
+            g.host(p + "/temperature_ready", after=(head_output,))
+            ready = g.compute(p + "/temperature", "temperature_scale", (t, v // tp), dtype="fp32")
+            if role == "old_log_prob":
+                clone = g.compute(p + "/logits_clone", "tensor_copy", (output_count,), dtype="fp32", after=(ready,))
+                ready = g.compute(p + "/entropy", "entropy_from_logits", (t, v // tp), dtype="fp32", after=(ready,))
+                for name in ("max", "sum", "weighted_sum"):
+                    ready = g.collective(p + "/entropy_" + name, "all_reduce", t * 4, "tp", after=(ready,))
+            ready = g.compute(p + "/logprob", "vocab_parallel_cross_entropy", (t, v // tp), dtype="fp32", after=(ready,))
             for name in ("max", "sum", "target"):
                 ready = g.collective(p + "/logprob_" + name, "all_reduce", t * 4, "tp", after=(ready,))
             if role == "old_log_prob":
-                ready = g.compute(p + "/entropy", "entropy_from_logits", (t, v // tp), after=(ready,))
-                ready = g.collective(p + "/entropy_reduce", "all_reduce", t * 4, "tp", after=(ready,))
+                g.interval(clone, ready, "entropy_logits", output_count * 4)
         if training:
             loss = "value_loss" if value else ("grpo_kl_loss" if self.settings["use_kl_loss"] else "grpo_policy_loss")
             shape = (len(batch["sample_ids"]), batch["max_response_length"]) if value else (batch["response_tokens"],)
             g.compute(p + "/loss", loss, shape, dtype="fp32", after=(ready,))
             g.compute(p + "/loss_backward", loss + "_backward", shape, dtype="fp32")
             if value:
+                g.compute(p + "/head_gradient_cast", "gpu_cast_fp32_bf16", (output_count, 1), dtype="fp32")
                 self._linear_backward(g, p + "/head_backward", local, 1, h)
                 ready = g.compute_tail
             else:
-                g.compute(p + "/logprob_backward", "vocab_parallel_cross_entropy_backward", (t, v // tp))
-                if self.settings["temperature"] != 1:
-                    g.compute(p + "/temperature_backward", "temperature_scale", (t, v // tp))
+                g.compute(p + "/logprob_backward", "vocab_parallel_cross_entropy_backward", (t, v // tp), dtype="fp32")
+                g.compute(p + "/temperature_backward", "temperature_scale", (t, v // tp), dtype="fp32")
+                g.compute(p + "/head_gradient_cast", "gpu_cast_fp32_bf16", (output_count, 1), dtype="fp32")
                 ready = self._column_backward(g, p + "/head_backward", t, v, h, after=(g.compute_tail,))
             head_end = g.compute_tail
             g.compute(p + "/final_norm_backward", "rms_norm_backward", (local, h), after=(ready,))
@@ -445,10 +552,11 @@ class MegatronOperatorWorkload:
                 ready = self._vision_language(g, p + "/visual_gradient_mask", vision["backward_mask"], after=(ready,))
             last = g.compute(p + "/embedding_backward", "embedding_backward", (t, v // tp, h), after=(ready,))
         else:
-            last = g.compute(p + "/output_materialize", "tensor_copy", (batch["response_tokens"],), after=(ready,))
+            last = g.compute(p + "/output_materialize", "tensor_copy", (batch["response_tokens"],), dtype="fp32", after=(ready,))
             head_end = last
         g.interval(first, last, "hidden", local * h * 6)
-        g.interval(head, head_end, "head_output", local * 4 if value else t * v // tp * 2)
+        g.interval(head, head_output, "head_bf16_output", output_count * 2)
+        g.interval(head_output, head_end, "head_output", (t if value else output_count) * 4)
         for begin, end in layers:
             g.interval(begin, end, "layer_workspace", self._workspace_bytes(batch, routing))
 
@@ -465,7 +573,28 @@ class MegatronOperatorWorkload:
         mlp_tokens = sum(routing["expert_tokens"]) if routing else t
         return max(t * h * 4, mlp_tokens * f // tp * 6)
 
+    def _optimizer_cost_keys(self, rank, *, first):
+        categories = [info for info in self.layout.by_rank[rank].values() if info["trainable"]]
+        dtypes = self.settings["state_dtypes"]
+        sizes = {name: 2 if dtype == "bf16" else 4 for name, dtype in dtypes.items()}
+        count = sum(info["optimizer_numel"] for info in categories)
+        parameters = sum(info["parameters"] for info in categories)
+        keys = {"norm": ("grad_norm", dtypes["gradient"], (count, parameters), ()),
+                "clip": ("grad_clip", dtypes["gradient"], (count, parameters), ())}
+        if first:
+            keys["init"] = ("init_optimizer_moments", "fp32", (count, parameters, sizes["exp_avg"], sizes["exp_avg_sq"]), ())
+            if self.settings["precision_aware_optimizer"]:
+                keys["master_init"] = ("gradient_cast_bf16_fp32", "fp32", (count,), ())
+        keys["adamw"] = ("adamw", "fp32", (count, parameters, sizes["gradient"], sizes["exp_avg"], sizes["exp_avg_sq"]), ())
+        keys["cast"] = ("gpu_cast_fp32_bf16", "fp32", (count, parameters), ())
+        keys["zero_grad"] = ("gradient_zero", dtypes["gradient"], (sum(info["buffer_numel"] for info in categories),), ())
+        return keys
+
     def _optimizer(self, g, *, first):
+        keys = self._optimizer_cost_keys(g.rank, first=first)
+        def compute(name, **kwargs):
+            kernel, dtype, shape, lengths = keys[name]
+            return g.compute("optimizer/" + name, kernel, shape, dtype=dtype, lengths=lengths, **kwargs)
         ready = g.compute_tail
         dtypes = self.settings["state_dtypes"]
         sizes = {name: 2 if dtype == "bf16" else 4 for name, dtype in dtypes.items()}
@@ -483,53 +612,52 @@ class MegatronOperatorWorkload:
                 if ".q_norm." in p["name"] or ".k_norm." in p["name"])
         if sequence:
             ready = g.collective("sequence_parameter_grads", "all_reduce", sequence * sizes["gradient"], "tp", after=(ready,))
-        count = sum(c["optimizer_numel"] for c in categories.values())
-        parameters = sum(c["parameters"] for c in categories.values())
-        g.compute("optimizer/norm", "grad_norm", (count, parameters), dtype=dtypes["gradient"], after=(ready,),
+        compute("norm", after=(ready,),
             state=NodeState(read_views=views("gradient")))
         ready = g.collective("optimizer/norm_reduce", "all_reduce", 4, "dp", after=(g.compute_tail,))
         ready = g.collective("optimizer/norm_tp", "all_reduce", 4, "tp", after=(ready,))
-        g.compute("optimizer/clip", "grad_clip", (count, parameters), dtype=dtypes["gradient"], after=(ready,),
+        compute("clip", after=(ready,),
             state=NodeState(write_views=views("gradient")))
         if first:
-            g.compute("optimizer/init", "init_optimizer_moments", (count, parameters, sizes["exp_avg"], sizes["exp_avg_sq"]), dtype="fp32",
+            compute("init",
                 state=self.layout.optimizer_initialization(g.rank, g.prefix + "/optimizer/init"))
             if self.settings["precision_aware_optimizer"]:
-                g.compute("optimizer/master_init", "gradient_cast_bf16_fp32", (count,), dtype="fp32",
+                compute("master_init",
                     state=NodeState(read_views=views("parameter"), write_views=views("master")))
-        g.compute("optimizer/adamw", "adamw", (count, parameters, sizes["gradient"], sizes["exp_avg"], sizes["exp_avg_sq"]), dtype="fp32",
+        compute("adamw",
             state=NodeState(read_views=views("gradient", "master", "exp_avg", "exp_avg_sq"),
                 write_views=views("master", "exp_avg", "exp_avg_sq")))
-        ready = g.compute("optimizer/cast", "gpu_cast_fp32_bf16", (count, parameters), dtype="fp32",
+        ready = compute("cast",
             state=NodeState(read_views=views("master"), write_views=views("parameter")))
         if self.settings["use_distributed_optimizer"]:
             for category, info in categories.items():
                 ready = g.collective("parameter_sync/" + category, "all_gather", info["buffer_numel"] // len(self.parallel["groups"][info["dp_group"]]) * sizes["parameter"],
                     "expert_dp" if category == "expert" else "dp", after=(ready,))
-        count = sum(c["buffer_numel"] for c in categories.values())
-        g.compute("optimizer/zero_grad", "gradient_zero", (count,), dtype=dtypes["gradient"], after=(ready,),
+        compute("zero_grad", after=(ready,),
             state=NodeState(write_views=views("gradient")))
         g.tasks[-1] = replace(g.tasks[-1], optimizer_step=0)
 
 
 def _bind_role(tasks, costs, preparation):
     operations = MegatronOperatorWorkload.bind_costs(tasks, costs)
-    if preparation is None:
-        return list(operations)
     hosts, result = {}, []
     for task, op in zip(tasks, operations):
+        if task.kind == "host":
+            parents = tuple(dict.fromkeys((*op.depends_on, hosts.get(op.rank))))
+            result.append(replace(op, duration_ns=preparation[task.kernel] if preparation and task.kernel else 0,
+                depends_on=tuple(p for p in parents if p)))
+            hosts[op.rank] = op.operation_id
+            continue
         name = op.operation_id + "/host_submit"
         parents = (hosts[op.rank],) if op.rank in hosts else ()
         transaction = {"init_optimizer_moments": "optimizer_state_prepare",
                        "adamw": "optimizer_workspace_prepare"}.get(task.kernel, "operator_submit")
-        if task.kind == "transfer" and task.task_id.endswith(("/reference/load", "/reference/unload")):
-            transaction = "reference_copy_prepare"
-        result.append(Operation(name, "host", op.rank, preparation[transaction], parents))
+        result.append(Operation(name, "host", op.rank, preparation[transaction] if preparation else 0, parents))
         hosts[op.rank] = name
         result.append(replace(op, depends_on=(*op.depends_on, name)))
         # Real verl reads the global token count and detached loss on CPU.
         # Only future submissions wait; GPU work already submitted stays live.
-        if (task.task_id.endswith(("/batch_tokens", "/output_materialize"))
+        if (task.task_id.endswith("/output_materialize")
                 or task.kernel in ("grpo_kl_loss", "grpo_policy_loss", "value_loss", "grad_clip")):
             name = op.operation_id + "/cpu_value_ready"
             result.append(Operation(name, "host", op.rank, 0, (op.operation_id, hosts[op.rank])))

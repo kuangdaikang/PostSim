@@ -22,6 +22,9 @@
 #include <cmath>
 #include <algorithm>
 #include <fstream>
+#include <cstdio>
+#include <cstdlib>
+#include <iterator>
 #include "MockNcclLog.h"
 using namespace std;
 namespace MockNccl {
@@ -31,7 +34,8 @@ namespace MockNccl {
 
   MockNcclGroup::MockNcclGroup(int group_id, GroupType type,
       const std::vector<int>& members, int gpus_per_node,
-      const std::vector<int>& switches, GPUType hardware) : gpu_type(hardware) {
+      const std::vector<int>& switches, GPUType hardware)
+      : gpu_type(hardware), consume_flow_models(true) {
     std::set<int> nodes;
     std::vector<int> group_switches;
     for (int rank : members) {
@@ -336,22 +340,14 @@ namespace MockNccl {
         break;
     }
     flow_model_name = flow_model_name + "_" + std::to_string(gp_idx) + "_" + std::to_string(layer_num) + "_" + std::to_string(static_cast<int>(loopstate)) + "_" + std::to_string(static_cast<int>(op)) + "_" + std::to_string(data_size);
-    if(flow_models.count(flow_model_name)){
-      FlowName2nums[flow_model_name] ++;
-      std::shared_ptr<void> presult;
-      if(flow_models[flow_model_name].count(rank)!=0)
-        presult = flow_models[flow_model_name][rank];
-      else{
-        presult = nullptr;
-      }
-      return presult;
-    } else {
+    auto cached = flow_models.find(flow_model_name);
+    if (cached == flow_models.end()) {
       auto peer_bytes = postsim_peer_bytes.find(layer_num);
       if (op == AstraSim::ComType::All_to_All && peer_bytes != postsim_peer_bytes.end())
         flow_models[flow_model_name] = genAlltoAllFlowModels(type, rank, data_size, peer_bytes->second);
       else
         flow_models[flow_model_name] = genFlowModels(type,rank,op,data_size);
-      FlowName2nums[flow_model_name]= 1;
+      FlowName2nums[flow_model_name]= 0;
       // Switch: SIMAI_DUMP_DETAILED_FLOWS (default "1" = enabled, preserves existing behavior).
       // Set to "0" to skip generating ncclFlowModel_detailed_flows.csv. This dump only
       // reads flow_models and writes a file; it never mutates simulation state, so the
@@ -366,8 +362,24 @@ namespace MockNccl {
         struct ncclInfo* dump_info = get_algo_proto_info(type, rank, op, data_size);
         dumpDetailedFlowModels(flow_model_name, op, data_size, flow_models[flow_model_name], dump_info);
       }
-      return flow_models[flow_model_name][rank];
+      cached = flow_models.find(flow_model_name);
     }
+    auto rank_model = cached->second.find(rank);
+    std::shared_ptr<void> result = rank_model == cached->second.end()
+        ? nullptr : rank_model->second;
+    const int consumers = ++FlowName2nums[flow_model_name];
+    if (consume_flow_models) {
+      // NcclFlowModel owns its local execution copy. Keep only maps that a
+      // later rank still needs, without changing flow IDs or rank arrival order.
+      if (rank_model != cached->second.end()) cached->second.erase(rank_model);
+      if (consumers == gp_info.nRanks) {
+        // Any remaining maps belong to switches, not additional GPU consumers.
+        flow_models.erase(cached);
+        FlowName2nums.erase(flow_model_name);
+        postsim_peer_bytes.erase(layer_num);
+      }
+    }
+    return result;
   }
 
   std::map<int,std::shared_ptr<FlowModels>> MockNcclGroup::genFlowModels(GroupType type , int rank, AstraSim::ComType op,uint64_t data_size){
@@ -671,13 +683,20 @@ namespace MockNccl {
     } else {
       PXN_ENABLE = false;
     }
+    const int selected_channels = get_algo_proto_info(
+        type, rank, AstraSim::ComType::Reduce_Scatter, data_size)->nChannels;
+    ringchannels.erase(std::next(ringchannels.begin(), selected_channels), ringchannels.end());
     nranks = gp_info.nRanks;
     chunkcount = nranks - 1;
-    chunksize = data_size / nranks / ringchannels.size();
-    data_size = data_size / nranks / ringchannels.size();
+    const uint64_t rank_bytes = data_size / nranks;
+    const uint64_t channel_bytes = rank_bytes / ringchannels.size();
+    const uint64_t extra_bytes = rank_bytes % ringchannels.size();
+    size_t channel_index = 0;
     for (auto it = ringchannels.begin(); it != ringchannels.end(); it++) {
       auto ring = it->second;
       auto ring_id = it->first;
+      chunksize = channel_bytes + (channel_index++ < extra_bytes);
+      data_size = chunksize;
       task_list = {};
       send_size = 0;
       chunkid = 0;
@@ -1349,6 +1368,9 @@ namespace MockNccl {
       ringchannels = Allringchannels[gp_idx];
       gp_info = AllGroups[gp_idx];
     }
+    const int selected_channels = get_algo_proto_info(
+        type, rank, AstraSim::ComType::All_Reduce, data_size)->nChannels;
+    ringchannels.erase(std::next(ringchannels.begin(), selected_channels), ringchannels.end());
     nranks = gp_info.nRanks;
     if (data_size < static_cast<uint64_t>(nranks)) {
       // A scalar may be smaller than the rank count. Preserve its full payload
@@ -1386,13 +1408,17 @@ namespace MockNccl {
     while (ringchannels.size() > 1 && data_size / nranks / ringchannels.size() == 0) {
       ringchannels.erase(std::prev(ringchannels.end()));
     }
-    chunksize = data_size / nranks / ringchannels.size();
-    data_size = data_size / nranks / ringchannels.size();
+    const uint64_t rank_bytes = data_size / nranks;
+    const uint64_t channel_bytes = rank_bytes / ringchannels.size();
+    const uint64_t extra_bytes = rank_bytes % ringchannels.size();
+    size_t channel_index = 0;
     int chunkcout = 2*(gp_info.nRanks-1);
 
     for(auto it = ringchannels.begin(); it !=ringchannels.end(); it++) {
       auto ring = it->second;
       auto ring_id = it->first;
+      chunksize = channel_bytes + (channel_index++ < extra_bytes);
+      data_size = chunksize;
       task_list = {};
       send_size = 0;
       int chunk_id = 0;
@@ -1752,10 +1778,15 @@ namespace MockNccl {
       gp_info = AllGroups[gp_idx];
     }
 
+    const int selected_channels = get_algo_proto_info(
+        type, rank, AstraSim::ComType::All_Gather, data_size)->nChannels;
+    ringchannels.erase(std::next(ringchannels.begin(), selected_channels), ringchannels.end());
     nranks = gp_info.nRanks;
     chunkcount = gp_info.nRanks-1;
-    chunksize = data_size / nranks / ringchannels.size();
-    data_size = data_size / nranks / ringchannels.size();
+    const uint64_t rank_bytes = data_size / nranks;
+    const uint64_t channel_bytes = rank_bytes / ringchannels.size();
+    const uint64_t extra_bytes = rank_bytes % ringchannels.size();
+    size_t channel_index = 0;
     bool PXN_ENABLE = false;
     const char* PXN_ENV = std::getenv("AS_PXN_ENABLE");
     if (PXN_ENV == "1") {
@@ -1766,6 +1797,8 @@ namespace MockNccl {
     for(auto it = ringchannels.begin(); it !=ringchannels.end(); it++) {
       auto ring = it->second;
       auto ring_id = it->first;
+      chunksize = channel_bytes + (channel_index++ < extra_bytes);
+      data_size = chunksize;
       task_list = {};
       send_size = 0;
       chunkid = 0;
@@ -2340,6 +2373,44 @@ namespace MockNccl {
     return node2treenode[nodes[(rank2index[root->node] + 1) % nodes.size()]];
   }
 
+  // NCCL v2.30.7 enqueue.cc topoGetAlgoInfo: tune each Ring call from the
+  // communicator's available channels and the selected protocol's thresholds.
+  static void select_ring_launch(ncclInfo* info, int available_channels, int ranks) {
+    const bool ll128 = info->protocol == NCCL_PROTO_LL128;
+    const int maximum_threads = ll128 ? 640 : 512;
+    const int minimum_threads = ll128 ? 160 : 64;
+    const char* thread_env = std::getenv(ll128 ? "NCCL_LL128_NTHREADS" : "NCCL_NTHREADS");
+    int threads = thread_env ? std::atoi(thread_env) : -2;
+    if (threads <= 0) threads = maximum_threads;
+    else if (threads % 32 != 0) threads = maximum_threads;
+    else threads = std::max(minimum_threads, std::min(maximum_threads, threads));
+
+    long long thresholds[6] = {8, 8, 64, 8LL * ranks, 8, 64};
+    if (const char* env = std::getenv("NCCL_THREAD_THRESHOLDS")) {
+      long long supplied[6] = {-1, -1, -1, -1, -1, -1};
+      std::sscanf(env, "%lld %lld %lld %lld %lld %lld", &supplied[0], &supplied[1],
+                  &supplied[2], &supplied[3], &supplied[4], &supplied[5]);
+      for (int i = 0; i < 6; ++i)
+        if (supplied[i] >= 0) thresholds[i] = supplied[i];
+    }
+    const int protocol = info->protocol == NCCL_PROTO_UNDEF ? NCCL_PROTO_SIMPLE : info->protocol;
+    const uint64_t threshold = thresholds[3 + protocol];
+    int channels = available_channels;
+    if (const char* env = std::getenv("NCCL_MAX_NCHANNELS")) {
+      int maximum_channels = std::atoi(env);
+      if (maximum_channels != -2)
+        channels = std::min(channels, std::max(1, maximum_channels));
+    }
+    while (channels >= 2 && info->nBytes < static_cast<uint64_t>(channels) * threads * threshold)
+      --channels;
+    while (threads % 128 == 0 &&
+           info->nBytes < static_cast<uint64_t>(channels) * threads * threshold)
+      threads /= 2;
+    if (protocol == NCCL_PROTO_SIMPLE) threads += 32;
+    info->nChannels = channels;
+    info->nThreads = std::max(threads, 96);
+  }
+
   ncclInfo* MockNcclGroup::get_algo_proto_info(
       GroupType type,
       int rank,
@@ -2370,7 +2441,8 @@ namespace MockNccl {
     default:
       break;
     }
-    ncclInfoName+= "_"+std::to_string(static_cast<int>(op))+"_"+std::to_string(data_size);
+    ncclInfoName += "_" + std::to_string(gp_info.group_index) + "_" +
+        std::to_string(static_cast<int>(op)) + "_" + std::to_string(data_size);
     if(nccl_infos.count(ncclInfoName)){ 
       return nccl_infos[ncclInfoName];
     }else{ 
@@ -2383,7 +2455,8 @@ namespace MockNccl {
       }
     struct ncclInfo* info = new ncclInfo();
     info->nBytes = data_size;
-    info->nChannels = 0;
+    info->nChannels = Allringchannels.at(gp_info.group_index).size();
+    info->nThreads = 0;
     info->coll = static_cast<ncclFunc_t>(op);
     switch (op) {
       case AstraSim::ComType::All_Reduce:
@@ -2522,6 +2595,10 @@ namespace MockNccl {
         else                                info->protocol = NCCL_PROTO_SIMPLE;
       }
     }
+    if (info->algorithm == NCCL_ALGO_RING &&
+        (op == AstraSim::ComType::All_Reduce || op == AstraSim::ComType::All_Gather ||
+         op == AstraSim::ComType::Reduce_Scatter))
+      select_ring_launch(info, info->nChannels, gp_info.nRanks);
     nccl_infos[ncclInfoName] = info;
     return info;
     }

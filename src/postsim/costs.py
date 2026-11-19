@@ -10,6 +10,43 @@ from .hardware import GPUHardware
 from .operator_work import operator_cost_reference, operator_work
 
 
+class _CostKeyCollector:
+    """Reuse operator expansion without creating tasks, dependencies or states."""
+    def __init__(self):
+        self.keys = {}
+        self.rank, self.prefix = 0, ""
+        self.compute_tail = self.communication_tail = self.reduce_scatter_tail = None
+        self.compute_tails = {}
+
+    def compute(self, name, kernel, shape, *context, dtype="bf16", lengths=(), control=False, **unused):
+        if not control:
+            self.keys.setdefault((kernel, dtype, tuple(shape), tuple(lengths)), None)
+
+    def collective(self, *args, **kwargs):
+        return None
+
+    def transfer(self, *args, **kwargs):
+        return None
+
+    def host(self, *args, **kwargs):
+        return None
+
+    def interval(self, *args):
+        pass
+
+
+def _cost_batch_signature(batch):
+    """Sample identities do not affect work; their count can affect value loss."""
+    def freeze(value):
+        if isinstance(value, dict):
+            return tuple((key, freeze(item)) for key, item in sorted(value.items()))
+        if isinstance(value, (list, tuple)):
+            return tuple(map(freeze, value))
+        return value
+    return tuple((key, len(value) if key == "sample_ids" else freeze(value))
+                 for key, value in sorted(batch.items()))
+
+
 def _key(entry):
     return (entry["kernel"], entry["dtype"], tuple(entry["shape"]),
             tuple(entry.get("sequence_lengths", ())))
@@ -99,7 +136,10 @@ class OperatorCostTable:
         return self.lookup(key)["duration_ns"]
 
     def coverage(self, tasks, *, extra_keys=()):
-        keys = dict.fromkeys(task.cost_key for task in tasks if task.kind == "compute")
+        return self.coverage_keys((task.cost_key for task in tasks if task.kind == "compute"), extra_keys=extra_keys)
+
+    def coverage_keys(self, keys, *, extra_keys=()):
+        keys = dict.fromkeys(keys)
         keys.update(dict.fromkeys(extra_keys))
         covered, missing = [], []
         for key in keys:
@@ -143,7 +183,7 @@ class OperatorCostTable:
 
 
 def _fit_fixed_cost(anchors):
-    """Fit T=t0+rho*R with a nonnegative fixed cost, from multiple work sizes.
+    """Fit relative residuals of T=t0+rho*R across source work sizes.
 
     A single measurement cannot identify the fixed and throughput terms. This
     fit only uses baseline device times, never target measurements or role walls.
@@ -152,13 +192,19 @@ def _fit_fixed_cost(anchors):
     ys = [row["entry"]["duration_ns"] for row in anchors]
     if len(set(xs)) < 2:
         raise KeyError("At least two distinct baseline work sizes are needed to separate fixed cost")
-    xmean, ymean = sum(xs) / len(xs), sum(ys) / len(ys)
-    variance = sum((x - xmean) ** 2 for x in xs)
-    slope = sum((x - xmean) * (y - ymean) for x, y in zip(xs, ys)) / variance
+    # Equal relative-error weight prevents long kernels from erasing the
+    # independently measured fixed-service plateau of short kernels.
+    weights = [1 / (y * y) for y in ys]
+    total = sum(weights)
+    xmean = sum(w * x for w, x in zip(weights, xs)) / total
+    ymean = sum(w * y for w, y in zip(weights, ys)) / total
+    variance = sum(w * (x - xmean) ** 2 for w, x in zip(weights, xs))
+    slope = sum(w * (x - xmean) * (y - ymean) for w, x, y in zip(weights, xs, ys)) / variance
     if slope <= 0:
         raise KeyError("Baseline timings do not identify a positive throughput term")
     fixed = max(0.0, min(min(ys), ymean - slope * xmean))
-    slope = sum(x * (y - fixed) for x, y in zip(xs, ys)) / sum(x * x for x in xs)
+    slope = (sum(w * x * (y - fixed) for w, x, y in zip(weights, xs, ys))
+             / sum(w * x * x for w, x in zip(weights, xs)))
     residual = math.sqrt(sum((y - fixed - slope * x) ** 2 for x, y in zip(xs, ys)) / len(xs))
     return fixed, residual
 
@@ -187,11 +233,14 @@ def _fit_per_call_cost(anchors):
 class PortableOperatorCosts:
     """Scale one baseline implementation by actual work and target GPU rates.
 
-    The shared rule is T=n*t0+rho*max(F/compute_rate, bytes/bandwidth).
+    The shared rule is T=n*t0+rho*(source_efficiency/target_efficiency)
+    *max(F/compute_rate, bytes/bandwidth).
     Most operator keys represent one launch; multi-call keys supply n.
+    Source sweeps at matching layouts identify fixed service; the remaining
+    measured service, rather than a family-wide fitted time, defines efficiency.
     Families retain kernel implementation identity. Supported precision changes
-    reuse measured efficiency as an explicit approximation, with actual bytes
-    and target arithmetic rates. Sparse families use marked whole-device-time
+    reuse measured implementation/shape residuals with explicit hardware
+    efficiencies, actual bytes and target rates. Sparse families use marked whole-device-time
     scaling when fixed cost cannot be identified. A separate work estimator
     keeps serving implementations distinct; unknown kernels stay uncovered.
     """
@@ -219,11 +268,25 @@ class PortableOperatorCosts:
             self.families.setdefault(family, []).append(anchor)
             self.anchors_by_key[key] = anchor
         self.fits = {}
-        self.feature_bounds, self.family_sources = {}, {}
+        structural = {}
+        for family, anchors in self.families.items():
+            for anchor in anchors:
+                key = anchor["key"]
+                structural.setdefault((family, key[2][1:], len(key[3])), []).append(anchor)
+        # Separate fixed service within a measured layout, rather than fitting
+        # one intercept across unrelated matrix widths, vocabularies or heads.
+        # Only source measurements participate; absent size sweeps keep the
+        # original family estimate.
+        self.structural_fits = {}
+        for layout, anchors in structural.items():
+            try:
+                self.structural_fits[layout] = _fit_fixed_cost(anchors)
+            except KeyError:
+                pass
+        self.feature_bounds = {}
         for family, anchors in self.families.items():
             self.feature_bounds[family] = tuple((min(values), max(values))
                 for values in zip(*(a["work"].features for a in anchors)))
-            self.family_sources[family] = "; ".join(dict.fromkeys(a["entry"]["source"] for a in anchors))
             try:
                 if family[0] in ("gpu_cast_fp32_bf16", "gradient_accumulate") and family[3] == 2:
                     self.fits[family] = _fit_per_call_cost(anchors)
@@ -254,6 +317,8 @@ class PortableOperatorCosts:
         work = self.work_estimator(key)
         target_ideal = self.target_hardware.roofline_ns(work.flops, work.memory_bytes, work.compute_path)
         reference_ideal = self.baseline_hardware.roofline_ns(work.flops, work.memory_bytes, work.compute_path)
+        efficiency_ratio = (self.baseline_hardware.execution_efficiency
+                            / self.target_hardware.execution_efficiency)
         family = self._family(key, work)
         anchors = self.families.get(family, [])
         if not anchors:
@@ -272,13 +337,16 @@ class PortableOperatorCosts:
         metadata = {"kind": "scaled", "scaled": True, "extrapolated": extrapolated,
                     "baseline_hardware": self.baseline_hardware.name, "target_hardware": self.target_hardware.name,
                     "compute_path": work.compute_path, "flops": work.flops, "memory_bytes": work.memory_bytes,
-                    "roofline_ns": target_ideal}
+                    "roofline_ns": target_ideal,
+                    "baseline_execution_efficiency": self.baseline_hardware.execution_efficiency,
+                    "target_execution_efficiency": self.target_hardware.execution_efficiency,
+                    "hardware_efficiency_ratio": efficiency_ratio}
         precision_scaled = family[1] != key[1]
         storage_scaled = key[0] in ("adamw", "init_optimizer_moments") and len(key[2]) in (4, 5)
         approximate = precision_scaled or storage_scaled
         if approximate:
             metadata.update(baseline_dtype=family[1], precision_scaled=precision_scaled, storage_scaled=storage_scaled,
-                precision_assumption="Same measured kernel efficiency and fixed cost; target arithmetic rate and actual storage bytes")
+                precision_assumption="Same implementation/shape residual with hardware efficiency ratio; actual arithmetic and storage")
         def distance(anchor):
             # Compare work on the same reference GPU. Shape proximity alone
             # can otherwise make empty-work anchors neighbors of active work.
@@ -289,22 +357,12 @@ class PortableOperatorCosts:
         if isinstance(fit, str):
             anchor = min(anchors, key=distance)
             return metadata | {
-                "duration_ns": max(1, round(anchor["entry"]["duration_ns"] * target_ideal / anchor["roofline_ns"])),
+                "duration_ns": max(1, round(anchor["entry"]["duration_ns"] * target_ideal
+                                             / anchor["roofline_ns"] * efficiency_ratio)),
                 "source": anchor["entry"]["source"], "approximate": True, "unseparated_fixed": True,
                 "scaling_method": "unseparated_roofline_ratio", "unseparated_reason": fit,
-                "assumption": "Whole measured device time scales by roofline ratio; no fixed cost inferred",
+                "assumption": "Whole device time scales by roofline and explicit hardware efficiency ratios; no fixed cost inferred",
             }
-        if isinstance(fit, dict):
-            calls = key[2][1]
-            fixed = calls * fit["per_call_ns"]
-            return metadata | {"duration_ns": max(1, round(fixed + fit["rho"] * target_ideal)),
-                               "source": self.family_sources[family],
-                               "approximate": False, "unseparated_fixed": False,
-                               "scaling_method": "per_call_plus_roofline", "device_calls": calls,
-                               "per_call_ns": fit["per_call_ns"], "fixed_ns": fixed, "rho": fit["rho"],
-                               "baseline_fit_rmse_ns": fit["rmse_ns"],
-                               "assumption": "per-call device fixed cost and data efficiency transfer; excludes CPU service"}
-        fixed, residual = fit
         exact = self.anchors_by_key.get(key)
         nearest = [exact] if exact is not None else heapq.nsmallest(2, anchors, key=distance)
         distances = [distance(anchor) for anchor in nearest]
@@ -316,22 +374,47 @@ class PortableOperatorCosts:
             weights = [1.0] * len(nearest)
         else:
             weights = [1 / d for d in distances]
-        # A fixed-dominated anchor has no identifiable variable remainder;
-        # scaling its whole duration would turn launch cost into throughput.
-        rho = sum(weight * max(0.0, anchor["entry"]["duration_ns"] - fixed) / anchor["roofline_ns"]
-                  for anchor, weight in zip(nearest, weights)) / sum(weights)
-        return metadata | {"duration_ns": max(1, round(fixed + rho * target_ideal)),
+        fixed = rho = residual = 0.0
+        multi_call = isinstance(fit, dict)
+        structural_count = 0
+        for anchor, weight in zip(nearest, weights):
+            anchor_key = anchor["key"]
+            local = self.structural_fits.get((family, anchor_key[2][1:], len(anchor_key[3])))
+            if local is not None:
+                offset, rmse = local
+                structural_count += 1
+            elif multi_call:
+                offset, rmse = anchor_key[2][1] * fit["per_call_ns"], fit["rmse_ns"]
+            else:
+                offset, rmse = fit
+            # A fit must not assign more fixed work than its actual anchor.
+            # The remaining measured service, not a global fitted efficiency,
+            # is what migrates with target throughput.
+            offset = min(offset, anchor["entry"]["duration_ns"])
+            rho += weight * (anchor["entry"]["duration_ns"] - offset) / anchor["roofline_ns"]
+            call_ratio = key[2][1] / anchor_key[2][1] if multi_call else 1
+            fixed += weight * offset * call_ratio
+            residual += weight * rmse
+        total_weight = sum(weights)
+        fixed, rho, residual = fixed / total_weight, rho / total_weight, residual / total_weight
+        return metadata | {"duration_ns": max(1, round(fixed + rho * target_ideal * efficiency_ratio)),
                 "source": "; ".join(a["entry"]["source"] for a in nearest),
                 "approximate": approximate, "unseparated_fixed": False,
-                "scaling_method": "fixed_plus_roofline", "fixed_ns": fixed, "rho": rho,
+                "scaling_method": "per_call_plus_roofline" if multi_call else "fixed_plus_roofline",
+                "fixed_ns": fixed, "rho": rho,
+                "fixed_fit_scope": "measured_layout" if structural_count == len(nearest) else "family_fallback",
+                **({"device_calls": key[2][1], "per_call_ns": fixed / key[2][1]} if multi_call else {}),
                 "baseline_fit_rmse_ns": residual,
-                "assumption": "baseline implementation efficiency and fixed device cost transfer"}
+                "assumption": "Source implementation/shape residual uses explicit hardware efficiency ratio; fixed device cost transfers"}
 
     def __getitem__(self, key):
         return self.lookup(key)["duration_ns"]
 
     def coverage(self, tasks, *, extra_keys=()):
-        keys = dict.fromkeys(task.cost_key for task in tasks if task.kind == "compute")
+        return self.coverage_keys((task.cost_key for task in tasks if task.kind == "compute"), extra_keys=extra_keys)
+
+    def coverage_keys(self, keys, *, extra_keys=()):
+        keys = dict.fromkeys(keys)
         keys.update(dict.fromkeys(extra_keys))
         covered, missing = [], []
         for key in keys:
@@ -378,14 +461,20 @@ class EstimatedOperatorCosts(PortableOperatorCosts):
         if rule is None or not ({key[1], reference[1]} & set(rule["dtypes"])):
             raise KeyError(f"No measured or explicitly estimated implementation family: {family}")
         rates = self.estimates["rates"] | rule.get("rates", {})
-        compute = work.flops / (self.target_hardware.compute_flops_per_s[work.compute_path] * rates["compute_efficiency"]) * 1e9
+        compute = work.flops / (self.target_hardware.compute_rate(work.compute_path) * rates["compute_efficiency"]) * 1e9
         memory = work.memory_bytes / (self.target_hardware.memory_bandwidth_bytes_per_s * rates["memory_efficiency"]) * 1e9
-        duration = round(max(compute, memory) + rule["device_launches"] * rates["device_launch_ns"])
+        efficiency_ratio = (self.baseline_hardware.execution_efficiency
+                            / self.target_hardware.execution_efficiency)
+        duration = round(max(compute, memory) * efficiency_ratio
+                         + rule["device_launches"] * rates["device_launch_ns"])
         self.estimated_counts[key[0]] += 1
         return {"duration_ns": max(1, duration), "kind": "estimated", "source": self.estimates["source"],
                 "scaled": True, "extrapolated": True, "approximate": True, "unseparated_fixed": False,
                 "scaling_method": "explicit_structural_roofline", "flops": work.flops,
                 "memory_bytes": work.memory_bytes, "compute_path": work.compute_path,
+                "baseline_execution_efficiency": self.baseline_hardware.execution_efficiency,
+                "target_execution_efficiency": self.target_hardware.execution_efficiency,
+                "hardware_efficiency_ratio": efficiency_ratio,
                 "precision_scaled": key[1] not in rule["dtypes"],
                 "estimate_parameters": rates | {"device_launches": rule["device_launches"]},
                 "assumption": "Engineering efficiency and launch estimates; not measured or accuracy validated"}

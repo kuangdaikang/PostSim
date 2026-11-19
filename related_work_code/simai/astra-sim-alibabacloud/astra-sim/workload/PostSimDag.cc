@@ -128,13 +128,42 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
 #ifndef NS3_MTP
   invalid("this frontend requires the native ns-3/MTP build");
 #endif
+  // Sys instances are constructed sequentially before simulation starts.
+  // Parse one global graph, then transfer each rank's nodes without copying.
+  static std::map<std::string, ParsedGraph> parsed_graphs;
+  auto found = parsed_graphs.find(path);
+  if (found == parsed_graphs.end()) {
+    found = parsed_graphs.emplace(path, load(path, sys->all_gpus[0])).first;
+  }
+  auto& graph = found->second;
+  if (graph.gpu_count != sys->all_gpus[0]) invalid("ranks disagree on GPU count");
+  groups = graph.groups;
+  // Switch Sys instances have no GPU operations, but still finish normally.
+  if (sys->id < graph.gpu_count) nodes = std::move(graph.rank_nodes.at(sys->id));
+  for (auto& entry : nodes) {
+    auto& node = entry.second;
+    node.remaining = node.parents.size();
+    for (int parent : node.parents) {
+      auto found = nodes.find(parent);
+      if (found == nodes.end()) invalid("dependency must name a node on the same rank");
+      found->second.children.push_back(entry.first);
+    }
+    if (node.remaining == 0) ready.insert(entry.first);
+  }
+}
+
+PostSimDag::ParsedGraph PostSimDag::load(const std::string& path, int gpu_count) {
   std::ifstream input(path);
   std::string tag, line;
   int ranks, count, resources, group_count;
   if (!(input >> tag >> ranks >> count >> resources >> group_count) || tag != "POSTSIM_DAG_V4" ||
-      ranks != sys->all_gpus[0] || count < 1 || resources < 0 || group_count < 1) {
+      ranks != gpu_count || count < 1 || resources < 0 || group_count < 1) {
     invalid("invalid header or GPU count");
   }
+  ParsedGraph graph;
+  graph.gpu_count = ranks;
+  graph.rank_nodes.resize(ranks);
+  std::map<int, Group> groups;
   std::set<int> resource_ids;
   if (resources) {
     const char* single_lp = std::getenv("POSTSIM_NATIVE_SINGLE_LP");
@@ -234,20 +263,11 @@ PostSimDag::PostSimDag(Sys* sys, const std::string& path) : sys(sys) {
       invalid("zero collective payload requires a peer-byte matrix");
     }
     if (row >> tag) invalid("unexpected node field");
-    if (rank == sys->id) nodes.emplace(id, std::move(node));
+    graph.rank_nodes[rank].emplace(id, std::move(node));
   }
   if (input >> tag) invalid("unexpected trailing input");
-  for (auto& entry : nodes) {
-    auto& node = entry.second;
-    node.remaining = node.parents.size();
-    for (int parent : node.parents) {
-      auto found = nodes.find(parent);
-      if (found == nodes.end()) invalid("dependency must name a node on the same rank");
-      found->second.children.push_back(entry.first);
-    }
-    if (node.remaining == 0) ready.insert(entry.first);
-  }
-
+  graph.groups = std::make_shared<const std::map<int, Group>>(std::move(groups));
+  return graph;
 }
 
 void PostSimDag::call(EventType event, CallData* data) {
@@ -338,7 +358,7 @@ void PostSimDag::issue_ready() {
 #endif
     } else {
       communication_busy = true;
-      const auto& group = groups.at(node.group);
+      const auto& group = groups->at(node.group);
       if (!node.peer_bytes.empty()) {
         size_t local = std::find(group.members.begin(), group.members.end(), sys->id) - group.members.begin();
         bool remote = false;

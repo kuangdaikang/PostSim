@@ -255,7 +255,8 @@ def vision_operator_work(key):
             raise KeyError("Noncausal attention needs the actual packed frame lengths")
         pairs = sum(n * n for n in lengths)
         return OperatorWork(4 * pairs * heads * dim, 4 * size * tokens * heads * dim + 4 * tokens * heads,
-                            tensor, (tokens, heads, dim, pairs, max(lengths), len(lengths)))
+                            "bf16_tensor_mma_sync" if dtype == "bf16" else scalar,
+                            (tokens, heads, dim, pairs, max(lengths), len(lengths)))
     if lengths:
         raise KeyError(key)
     if kernel == "torch/position_indices":

@@ -9,6 +9,7 @@
 
 // Forward declarations
 using DeviceId = int;
+class Link;
 
 /**
  * Chunk class represents a chunk.
@@ -43,15 +44,14 @@ class Chunk {
   void invoke_callback() noexcept;
   void set_transmission_start_time(EventTime start_time) noexcept;
   [[nodiscard]] EventTime get_transmission_start_time() const noexcept;
-  [[nodiscard]] EventId get_completion_event_id() const noexcept;
-  void set_completion_event_id(EventId event_id) noexcept;
-  void set_topology(Topology* topology) noexcept;
-  Topology* get_topology() const noexcept;
   [[nodiscard]] const Route& get_route() const noexcept;
   [[nodiscard]] std::shared_ptr<Device> get_dest_device() const noexcept; // New method
   
   // Methods for efficient link management
-  void add_active_link_key(const std::pair<DeviceId, DeviceId>& link_key) noexcept;
+  void add_active_link(Link* link, const std::pair<DeviceId, DeviceId>& link_key) noexcept;
+  [[nodiscard]] const std::vector<Link*>& get_active_links() const noexcept;
+  [[nodiscard]] bool is_rate_fixed(uint64_t epoch) const noexcept;
+  void mark_rate_fixed(uint64_t epoch) noexcept;
   [[nodiscard]] const std::vector<std::pair<DeviceId, DeviceId>>& get_active_link_keys() const noexcept;
   
 
@@ -61,12 +61,12 @@ class Chunk {
   double remaining_size;
   Route route;
   std::vector<std::pair<DeviceId, DeviceId>> active_link_keys; // Track which links this chunk is active on
+  std::vector<Link*> active_links;
+  uint64_t rate_fixed_epoch_ = 0;
   Callback callback;
   CallbackArg callback_arg;
   EventTime transmission_start_time;
   double rate;
-  EventId completion_event_id_;
-  Topology* topology;
 };
 
 #endif // _CHUNK_

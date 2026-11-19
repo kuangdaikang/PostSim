@@ -1242,15 +1242,13 @@ CollectivePhase Sys::generate_collective_phase(
               
               if(nccl_info->algorithm == NCCL_ALGO_RING) {
                 std::shared_ptr<MockNccl::FlowModels> RingFlowModels = std::static_pointer_cast<MockNccl::FlowModels>(ptr_FlowModels);
-                std::map<int,std::map<int,std::vector<int>>> channels;
-                {
-                  Sys::sysCriticalSection cs;
-                  channels = comm->get_rings();
-                  cs.ExitSection();
-                }
+                // FlowModels keys are (channel_id, flow_id), so the final key
+                // gives the actual channel range, including single-channel paths.
+                const int channels = RingFlowModels && !RingFlowModels->empty()
+                    ? RingFlowModels->rbegin()->first.first + 1 : 1;
                 NcclLog->writeLog(NcclLogLevel::DEBUG,"rank %d generate FlowModels",id);
                 if(RingFlowModels != nullptr){
-                  NcclLog->writeLog(NcclLogLevel::DEBUG,"rank %d NcclMock generate  %d channel and flow model count:  %d",id,channels.size(),RingFlowModels->size());
+                  NcclLog->writeLog(NcclLogLevel::DEBUG,"rank %d NcclMock generate  %d channel and flow model count:  %d",id,channels,RingFlowModels->size());
                   for (auto flow : *RingFlowModels) {
                     int prev;
                     int parent_flow_id;
@@ -1286,7 +1284,7 @@ CollectivePhase Sys::generate_collective_phase(
                         injection_policy,
                         boost_mode,
                         RingFlowModels,
-                        channels.size(),
+                        channels,
                         nccl_info->algorithm,
                         nccl_info->protocol));
                 return vn;
@@ -2190,6 +2188,7 @@ void Sys::handleEvent(void* arg) {
     AstraSim::SendPacketEventHandlerData* ehd = (AstraSim::SendPacketEventHandlerData*) arg;
     if(ehd->owner!=nullptr)
       ehd->owner->sendcallback(ehd);
+    delete ehd;
   }
 }
 

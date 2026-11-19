@@ -1,0 +1,45 @@
+diff --git a/astra-sim-alibabacloud/astra-sim/workload/Layer.cc b/astra-sim-alibabacloud/astra-sim/workload/Layer.cc
+index 9a78ae1..c9637a0 100644
+--- a/astra-sim-alibabacloud/astra-sim/workload/Layer.cc
++++ b/astra-sim-alibabacloud/astra-sim/workload/Layer.cc
+@@ -10,6 +10,7 @@ LICENSE file in the root directory of this source tree.
+ #include "astra-sim/system/AstraParamParse.hh"
+ // #ifdef ANALYTI
+ #include "astra-sim/system/calbusbw.h"
++#include <stdexcept>
+ // #endif
+ 
+ #ifdef NS3_MPI
+@@ -947,7 +948,7 @@ Tick Layer::compute_time(
+     int ep_size) {
+   UserParam* param = UserParam::getInstance();
+   Tick comp_time = 0;
+-  if (comtype == ComType::None) {
++  if (comtype == ComType::None || nranks <= 1 || data_size == 0) {
+     return 0;
+   }
+ 
+@@ -974,7 +975,12 @@ Tick Layer::compute_time(
+       if(nranks == 128) comp_time = 320000;
+       return comp_time;
+     }
+-  if (group_type == MockNccl::GroupType::TP ){
++  if (all_gpus <= gpus_per_server &&
++      (group_type == MockNccl::GroupType::DP || group_type == MockNccl::GroupType::DP_EP)) {
++      // A local DP group uses the intra-node fabric, not fractional NICs or
++      // one fictitious server per DP rank. Keep the actual group degree.
++      result = cal_busbw(gpu_type,nvlink_bw,bw_per_nic,nics_per_server,1,coll_type,nranks,nic_type);
++  }else if (group_type == MockNccl::GroupType::TP ){
+       //TP_comm_inside
+       if(tp_size <= gpus_per_server){
+       result = cal_busbw(gpu_type,nvlink_bw,bw_per_nic,nics_per_server,1,coll_type,tp_size,nic_type);
+@@ -1019,6 +1025,9 @@ Tick Layer::compute_time(
+       return comp_time;
+     }
+     
++    if (!(result.busbw > 0)) {
++      throw std::runtime_error("SimAI Analytical: invalid collective bandwidth; check group placement and NIC inputs");
++    }
+     bw_ratio = cal_ratio(data_size,nranks,tp_size,gpus_per_server,group_type,coll_type,result.is_nvlink);
+     cout<<"Communication Type: "<<coll_type<<"Communication Group: "<<group_type<<"Group Size: "<< nranks<<"Data Size: "<<data_size<<"Ratio: "<<bw_ratio<<"Bottleneck is nvlink: "<<result.is_nvlink<<endl;
+     if(comtype == ComType::All_Reduce){

@@ -12,7 +12,8 @@
     "notes": "GPU compute/HBM peak capabilities; memory_capacity_bytes is the existing observed usable device capacity.",
     "memory_capacity_bytes": 150109880320,
     "memory_latency_ns": 0,
-    "compute_capability": 9.0
+    "compute_capability": 9.0,
+    "execution_efficiency": 1.0
   },
   "cpu": {
     "memory_capacity_bytes": 1099511627776,

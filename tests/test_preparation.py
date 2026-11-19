@@ -68,10 +68,10 @@ class PreparationTests(unittest.TestCase):
             self.assertTrue(all(f"/r{rank}/" in parent for parent in ancestors(operations, next_prep)))
             submits = [op for op in plan.operations if op.rank == rank and op.operation_id.endswith("/operator_submit")]
             self.assertTrue(submits)
-            self.assertTrue(all(op.kind == "host" and op.duration_ns == 100_000 for op in submits))
+            self.assertTrue(all(op.kind == "host" and op.duration_ns == CONTROL_PRESETS_NS['preparation']['operator_submit'] for op in submits))
             autograd = [op for op in plan.operations if op.rank == rank and op.operation_id.endswith("/autograd_submit")]
             self.assertTrue(autograd)
-            self.assertTrue(all(op.kind == "host" and op.duration_ns == 100_000 for op in autograd))
+            self.assertTrue(all(op.kind == "host" and op.duration_ns == CONTROL_PRESETS_NS['preparation']['autograd_submit'] for op in autograd))
             self.assertIn(prefix + "micro0/layer0/recompute/q_proj/autograd_submit", operations)
             self.assertNotIn(pack + "/autograd_submit", operations)  # Dedicated preparation already covers pack.
             self.assertNotIn(gradient, ancestors(operations, gradient + "/autograd_submit"))
@@ -112,7 +112,7 @@ class PreparationTests(unittest.TestCase):
                 # A module submission waits for preceding CPU work, not its
                 # own GPU completion; unit preparation covers FSDP hooks once.
                 submit = prefix + "micro0/layer0/forward/q_proj/operator_submit"
-                self.assertEqual(operations[submit].duration_ns, 100_000)
+                self.assertEqual(operations[submit].duration_ns, CONTROL_PRESETS_NS['preparation']['operator_submit'])
                 self.assertNotIn(prefix + "micro0/layer0/forward/q_proj", ancestors(operations, submit))
                 gather = prefix + f"micro0/layer0/gather/{operation}"
                 self.assertNotIn(gather + "/operator_submit", operations)

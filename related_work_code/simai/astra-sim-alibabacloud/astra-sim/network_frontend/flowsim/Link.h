@@ -1,7 +1,7 @@
 #pragma once
 
 #include <memory>
-#include <list>
+#include <vector>
 #include "Type.h"
 #include "Chunk.h"
 
@@ -37,7 +37,10 @@ class Link {
     return latency;
   }
 
-  std::list<Chunk*> active_chunks;
+  std::vector<Chunk*> active_chunks;
+
+  // Index into the current Topology max-min allocation pass.
+  size_t allocation_index = 0;
 
  private:
   Bandwidth bandwidth;

@@ -1,0 +1,6 @@
+hardware: NVIDIA GeForce RTX 3080 Ti
+defaults:
+  endpoint_delay_ns:
+    value: 2500
+    source: user_selected_engineering_parameter
+    unit: ns

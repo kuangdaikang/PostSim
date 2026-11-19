@@ -16,7 +16,7 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 
 | 字段 | 含义 |
 |---|---|
-| `gpu_count`、`gpu` | 本次使用的卡数、算力、HBM 带宽、可用显存、计算能力版本 |
+| `gpu_count`、`gpu` | 本次使用的卡数、各精度/执行路径算力、HBM带宽、可用显存、计算能力与统一 `execution_efficiency`；效率未指定时为1 |
 | `cpu` | 主机内存容量、带宽和延迟 |
 | `interconnect` | 两后端共用的GPU/交换节点和链路图；每条边的单向有效 B/s、传播 ns，及SimCCL策略/物理主机分组 |
 | `simai.network` | 原生 ns-3 参数及原单位；文件名由框架生成 |
@@ -24,7 +24,7 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 | `simai.environment` | 显式原生通信覆盖；空对象使用固定的原生算法/协议系数，不继承 shell 的 `AS_*`、`SIMAI_*`、`NCCL_*` |
 | `transfer_resources`、`transfer_paths` | CPU↔GPU 链路的 B/s、ns 及每个 rank 的资源路径 |
 
-生成侧按 `gpu.name` 精确匹配 `related_work_code/llmservingsim/profiler/perf/<硬件名称>/hardware.yaml`。当前 [H200 公共配置](<../related_work_code/llmservingsim/profiler/perf/NVIDIA H200 NVL/hardware.yaml>) 的 `defaults` 保存公共链路 90 GB/s（转换为 GiB/s）、25 ns、endpoint 1300 ns，以及 AR/AG 分类参数。PostSim 不重复写入分类校准值；后端把适用的曲线附到匹配直连边，其余通信按硬件图本身的边权执行。
+生成侧按 `gpu.name` 精确匹配 `related_work_code/llmservingsim/profiler/perf/<硬件名称>/hardware.yaml`。当前 [H200 NVL公共配置](<../related_work_code/llmservingsim/profiler/perf/NVIDIA H200 NVL/hardware.yaml>) 的 `defaults` 保存公共链路90 GB/s（转换为GiB/s）、25 ns、endpoint 1300 ns及AR/AG分类参数；其他硬件读取各自目录的配置，不沿用这些数值。PostSim 不重复写入分类校准值；后端把适用的曲线附到匹配直连边，其余通信按硬件图本身的边权执行。
 
 完整物理图不要求另填均匀链路默认值。对应 `hardware.yaml` 可提供 endpoint 和已校准的分类曲线；没有校准时直接使用显式边权及后端公共服务预设，不回退到 H200 曲线。当前 H200 分类曲线限同域 TP2，继承时检查通信组、直连边和 endpoint，不能把未验证参数当作校准结果。逻辑维度的带宽/延迟仅为后端构图占位，不参与计时；物理图模式禁止依赖维度带宽的 OfflineGreedy 调度。
 
@@ -50,7 +50,7 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 
 当前工作负载仍显式提供各 epoch 的 minibatch 顺序，需设置 `actor.shuffle=false`。`ppo_mini_batch_size` 按 verl 口径填写 prompt 数，乘以 `rollout.n` 后等于一个 minibatch 的响应样本数；GRPO 示例为 `2 × 4 = 8`。生成 TP 显式使用 `actor_rollout_ref.rollout.tensor_model_parallel_size`，不再隐式等于整机卡数；PPO 四卡、TP2 对应两个生成副本。示例轨迹已经经过均衡，故 `trainer.balance_batch=false`，避免再次重排。
 
-[PPO 任务](models/qwen3_8b_ppo.json) 使用独立 Qwen3-8B critic、GAE 与正常同步顺序，actor/critic 分别准备微批及状态，共用资源池。它复用现有样本长度作配置和机制检查，不是 PPO 真机验证数据；新增价值头/损失成本尚未采集，正式成本覆盖检查会报告缺项。四卡资源预算也不代表现有 TP2 生成通信曲线能直接用于 TP4；本例使用两个 TP2 副本。
+[PPO 任务](models/qwen3_8b_ppo.json) 使用独立 Qwen3-8B critic、GAE 与正常同步顺序，actor/critic 分别准备微批及状态，共用资源池。该仓库示例复用既有样本长度，供配置和机制检查；PPO价值头及损失的主要算子已进入正式库。独立真机对照保存在工作区实验目录，不与此示例混为同一结果。四卡资源预算也不代表现有 TP2 生成通信曲线能直接用于 TP4；本例使用两个 TP2 副本。
 
 `trainer.critic_warmup` 按原生 verl 的 global step（从 1 开始）解释；例如设为 2 时只跳过第一轮 actor 更新。必要前向、critic 更新和发布保留，预热轮发布同一 actor 版本。
 
@@ -68,7 +68,7 @@ VLM 工作负载增加 `media`：媒体类型、`grid_thw` 及其在 prompt 中�
 
 VLM 奖励模型沿用 actor 的官方 processor 元数据；离线环境可在任务中将 `processor` 指向已下载目录，例如 `../.cache/model_configs/Qwen3-VL-8B-Instruct`（路径相对任务文件，应按实际位置填写）。默认使用官方模型标识取得元数据，不以奖励组件的逻辑名称下载 checkpoint。示例显式保留奖励 KV 预算，不会为避免容量失败而静默缩减。
 
-新增未测成本通过 `--cost-database profiles/estimated/cost_database.json` 显式启用，报告记录估算依据。该入口也提供逐链路通信估算系数；不把 H200 TP2 分类曲线直接用于更大通信组。`hardware/h200_nvl_8gpu_graph_example.json` 展示两组四卡直连与交换节点之间的桥接边，其中跨域规格是明确的工程示例，不能作为本机精度对照。
+默认读取 `profiles/cost_database.json`；PPO、MoE、视觉和视频的主要算子已补测。只有缺测实现或需要显式通信工程系数时，才通过 `--cost-database profiles/estimated/cost_database.json` 启用估算，匹配到正式实测族仍优先使用正式数据。该入口也提供逐链路通信估算系数；不把 H200 TP2 分类曲线直接用于更大通信组。`hardware/h200_nvl_8gpu_graph_example.json` 展示两组四卡直连与交换节点之间的桥接边，其中跨域规格是明确的工程示例，不能作为本机精度对照。
 
 ## VLM PPO 与固定规划示例
 
@@ -95,7 +95,7 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 
 同副本调用串行、不同副本并行；本步世界调用完成后，解码 BF16 像素回传 CPU，处理为 FP32 patches，再送入实际接收样本的策略 TP 实例。CPU 处理按一次提交加主要访存量/带宽估计。示例无真实视频文件；首步媒体作为已处理的 CPU 输入，后续媒体由世界调用产生。每步动作对应一个训练样本，所有步骤结束后统一更新并保留完整 actor 发布。
 
-`report.json` 单列策略生成、世界预测、像素处理和世界请求/帧数。它们已包含在 `generate_total_s` 中，不再次加到整轮耗时。CPU 处理和缺失算子成本目前使用参考估算，尚无新场景精度结论。世界模型完整调用测量只作独立验证，不替换其内部算子执行。
+`report.json` 单列策略生成、世界预测、像素处理和世界请求/帧数。它们已包含在 `generate_total_s` 中，不再次加到整轮耗时。CPU处理按提交与主要访存量/CPU带宽估算；世界模型与视觉主要计算读取正式算子库。已有规划精度结果见[实验汇总](../../.artifacts/experiments/dac2027/accuracy/comparison.md)，不据此将其他配置自动视为已验证。世界模型完整调用测量只作独立验证，不替换其内部算子执行。
 
 ## 环境、基准与生成文件
 
@@ -105,10 +105,10 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 - CPU/VMM 事务预设和原生后端固定算法系数继续作为跨目标共用的参考模型常数。通用指使用同一规则/常数，并不声称已经验证所有目标的精度。
 - 输出中的 `verl/workload.json` 保存自动取得的布局/微批，`verl/resolved_config.yaml` 保存展开后的原生配置，`verl/source.log` 用于检查 CPU 准备失败。`physical_cluster.json`、`physical_topology.txt`、`network.conf`、`models/` 是后端输入；`config.json` 保存展开后的任务与环境位置。生成侧生效参数见 `backend/network*.yml` 与 `backend/system.json`。这些均为运行产物，不作为下一次手工维护的输入。
 
-`models/architectures/qwen3_30b_a3b_2507.json` 与 `qwen3_vl_8b.json` 保存官方 HF 结构配置，供 CPU 适配与成本采集使用。Qwen3-VL 与完整 Qwen3-MoE 均完成两轮原生整程机制检查。MoE 使用训练 TP2/EP4、生成 TP2/engine-DP4/EP8，发布按不同专家布局转换；所有阶段保留实际通信和主要状态。结构来源分别为 Qwen3-30B-A3B-Instruct-2507、Qwen3-VL-8B-Instruct 的官方模型仓库。
+`models/architectures/qwen3_30b_a3b_2507.json` 与 `qwen3_vl_8b.json` 保存官方 HF 结构配置，供 CPU 适配与成本采集使用。Qwen3-VL 与完整Qwen3-MoE均完成两轮原生整程机制检查；多配置真机精度对照另保存在工作区实验目录。MoE 使用训练 TP2/EP4、生成 TP2/engine-DP4/EP8，发布按不同专家布局转换；所有阶段保留实际通信和主要状态。结构来源分别为 Qwen3-30B-A3B-Instruct-2507、Qwen3-VL-8B-Instruct 的官方模型仓库。
 
 
-八卡 MoE 示例（仅 CPU 仿真，跨域边权及新增成本为工程估计）：
+八卡MoE示例（仅CPU仿真；跨域边权和未标定通信系数是工程示例，计算优先使用正式实测族）：
 
 ```bash
 CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
@@ -121,4 +121,4 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 
 该图默认使用 FlowSim；若改为 ns-3，须另补交换链路对应的 ECN 阈值。FlowSim 不要求这些未使用的包级参数。
 
-将任务换为 `models/qwen3_30b_a3b_megatron_ppo.json` 可运行相同八 rank 池上的 MoE PPO，critic 为独立 Qwen3-8B；两轮原生机制检查已通过，仍使用显式估算库。
+将任务换为 `models/qwen3_30b_a3b_megatron_ppo.json` 可运行相同八 rank 池上的 MoE PPO，critic 为独立 Qwen3-8B；两轮原生机制检查已通过；此拓扑的通信继续使用显式工程系数，不能视作新增真机硬件规格。

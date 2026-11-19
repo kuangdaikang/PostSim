@@ -1,4 +1,6 @@
 """Explicit synchronous dependency rules; numeric learning is external."""
+from dataclasses import replace
+
 from .contracts import Command, GeneratedSample, Request, UpdateStep
 from .errors import StateConflict
 from .state import VersionState
@@ -50,15 +52,20 @@ class SyncRL:
     def requests(self, versions: VersionState) -> tuple[Request, ...]:
         if self.phase != "generate":
             raise StateConflict("Requests may only be formed at generation")
-        return tuple(Request(s.sample_id, s.group_id, self.round_id, s.prompt_tokens,
-                             versions.published_version, s.media)
-                     for s in self.workload.rounds[self.round_id].samples)
+        entry = self.workload.rounds[self.round_id]
+        samples = {s.sample_id: s for s in entry.samples}
+        return tuple(Request(s.sample_id, s.group_id, self.round_id,
+                             s.generation_prompt_tokens if s.generation_prompt_tokens is not None else s.prompt_tokens,
+                             versions.published_version,
+                             s.generation_media if s.generation_media is not None else s.media)
+                     for s in (samples[sid] for sid in entry.generation_sample_ids))
 
     def next_command(self, versions: VersionState) -> Command:
         if self.finished:
             raise StateConflict("Workflow already finished")
         round_input = self.workload.rounds[self.round_id]
-        ids = tuple(s.sample_id for s in round_input.samples)
+        ids = (round_input.generation_sample_ids if self.phase == "generate"
+               else tuple(s.sample_id for s in round_input.samples))
         output = None
         steps = ()
         component = "critic" if self.phase in ("values", "update_critic") else "actor"
@@ -90,7 +97,13 @@ class SyncRL:
         if self.phase == "generate":
             if tuple(x.request.sample_id for x in generated) != command.sample_ids:
                 raise StateConflict("Generated sample membership mismatch")
-            self.generated = {x.request.sample_id: x for x in generated}
+            by_id = {x.request.sample_id: x for x in generated}
+            # Rollout tokenization and submission order can differ from the
+            # captured training tensors. Later roles consume those tensors.
+            self.generated = {sample.sample_id: replace(by_id[sample.sample_id],
+                request=replace(by_id[sample.sample_id].request,
+                                prompt_tokens=sample.prompt_tokens, media=sample.media))
+                for sample in self.workload.rounds[self.round_id].samples}
         elif self.phase == "score":
             if command.sample_ids != tuple(self.generated):
                 raise StateConflict("Score inputs do not match generated sample membership")

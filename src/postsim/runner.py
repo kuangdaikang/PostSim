@@ -4,7 +4,7 @@ import json
 from pathlib import Path
 from time import perf_counter
 
-from .contracts import Completion, GeneratedSample, GenerationExecutor
+from .contracts import Completion, GeneratedSample, GenerationExecutor, OutcomePlan
 from .errors import PostSimError, StateConflict
 from .execution import execute_plan
 from .state import StorageLedger, VersionState
@@ -57,7 +57,8 @@ class Simulator:
         self.events.append(entry)
 
     def _node_observer(self, command, plan):
-        operations = {op.operation_id: op for op in plan.operations}
+        operations = {op.operation_id: op for op in plan.operations
+                      if op.state is not None or op.optimizer_step is not None}
         participants = _optimizer_participants(plan.operations)
         done = {step: set() for step in participants}
         state_devices = {}
@@ -163,6 +164,9 @@ class Simulator:
                     if self.round_cleanup is not None:
                         self.round_cleanup(command.round_id)
                 self.workflow.completed(command, generated)
+                if command.role == "generate":
+                    self._outcomes = tuple(OutcomePlan(s.request, s.output_tokens, s.provenance)
+                                           for s in self.workflow.generated.values())
                 self._record("completed", command, completion=asdict(completion),
                              versions=self.versions.snapshot(), storage=self.storage.snapshot(), **visible)
                 phase_end = perf_counter()

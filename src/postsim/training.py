@@ -2,6 +2,7 @@
 from dataclasses import dataclass, replace
 
 from .contracts import ExecutionPlan, NodeState, Operation
+from .costs import _CostKeyCollector, _cost_batch_signature
 from .errors import CoverageMissing, StateConflict, Unsupported
 from .frozen_components import frozen_vision_states, vision_calls, vision_input_work
 from .preparation import add_fsdp_preparation, add_role_io
@@ -9,7 +10,7 @@ from .training_state import FSDP2StorageLayout, Qwen3ActivationBudget, merge_sta
 from .vision import VisionOperator, vision_graph, vision_language_keys
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class TrainingTask:
     task_id: str
     rank: int
@@ -102,6 +103,34 @@ class FSDP2OperatorWorkload:
             self._optimizer(graph, first_step=index == 0)
             tasks.extend(graph.tasks)
         return tuple(tasks)
+
+    def cost_keys(self):
+        """Check actual batch/rank shapes without constructing execution DAGs."""
+        graph, seen_batches, seen_optimizers = _CostKeyCollector(), set(), set()
+        local_shapes = {rank: tuple(unit["local_numel"][rank] for unit in self.trainable_units.values())
+                        for rank in range(self.source["ranks"])}
+        for index, step in enumerate(self.source["steps"]):
+            for entry in step["ranks"]:
+                graph.rank = entry["rank"]
+                for micro, batch in enumerate(entry["micro_batches"]):
+                    signature = (local_shapes[graph.rank], bool(micro), _cost_batch_signature(batch))
+                    if signature not in seen_batches:
+                        seen_batches.add(signature)
+                        self._microbatch(graph, micro, batch)
+                signature = local_shapes[graph.rank], index == 0
+                if signature not in seen_optimizers:
+                    seen_optimizers.add(signature)
+                    self._optimizer(graph, first_step=index == 0)
+        seen_forwards = set()
+        for row in self.source["forwards"]:
+            for entry in row["ranks"]:
+                graph.rank = entry["rank"]
+                for micro, batch in enumerate(entry["micro_batches"]):
+                    signature = row["role"], _cost_batch_signature(batch)
+                    if signature not in seen_forwards:
+                        seen_forwards.add(signature)
+                        self._forward(graph, micro, batch, role=row["role"])
+        return tuple(graph.keys)
 
     def operations(self, index, costs):
         """Bind explicitly supplied costs; missing shapes never receive a placeholder duration."""

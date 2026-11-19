@@ -107,10 +107,11 @@ class PlanningTests(unittest.TestCase):
                                  for s in work.rounds[0].samples)
                 command = Command("round0.generate", "generate", 0, tuple(s["sample_id"] for s in samples), 0)
                 plan, = planning.prepare(command, outcomes, {})
-                events, context_allocations = [], {}
+                events, context_allocations, submitted_operations = [], {}, []
                 original_execute = backend.execute
 
                 def execute(plan, *, on_operation=None):
+                    submitted_operations.extend(plan.operations)
                     def observe(event):
                         events.append(event)
                         if on_operation is not None:
@@ -161,6 +162,21 @@ class PlanningTests(unittest.TestCase):
                     self.assertEqual(sum(call["phase_gpu_service_ns"].values()), call["gpu_service_ns"])
                     self.assertEqual(call["prefill_tokens_per_frame"], [257, 274])
                     self.assertEqual(call["cost_kind"], "operator_level")
+                # A storage-only tensor view launches no GPU kernel. Its
+                # dependency/alias event remains in the graph at zero service.
+                view = first + "/decode/context_token_ids"
+                self.assertEqual(times[view, "complete"], times[view, "start"])
+                for prefix in (first, parallel, serial):
+                    submitted = [op for op in submitted_operations
+                                 if op.operation_id.startswith(prefix + "/")
+                                 and op.operation_id.endswith("/submit")]
+                    self.assertTrue(all(op.kind == "host" and op.duration_ns >= 10 for op in submitted))
+                    norms = [op for op in submitted if op.operation_id.endswith("layernorm/submit")]
+                    self.assertTrue(norms)
+                    self.assertTrue(all(op.duration_ns == 6 * 10 for op in norms))
+                    call = next(c for row in records if row["kind"] == "world_predict"
+                                for c in row["calls"] if c["call"] == (first, parallel, serial).index(prefix))
+                    self.assertEqual(call["host_service_ns"], sum(op.duration_ns for op in submitted))
                 self.assertEqual(planning.round_peak_bytes[0]["cpu:0"], storage.peak_bytes["cpu:0"])
                 self.assertGreaterEqual(policy.media_inputs.round_peak_bytes[0]['gpu:0'],384+192+24)
                 self.assertFalse(policy.media_inputs.views)

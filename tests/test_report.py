@@ -12,6 +12,46 @@ from postsim.state import StorageLedger
 
 
 class ReportTests(unittest.TestCase):
+    def test_inference_work_includes_dp_batches_all_to_all_and_total_cpu_service(self):
+        from chakra.schema.protobuf.et_def_pb2 import (ALL_TO_ALL, COMM_COLL_NODE, COMP_NODE,
+            MEM_LOAD_NODE, MEM_STORE_NODE, GlobalMetadata, Node)
+        from chakra.src.third_party.utils.protolib import encodeMessage
+        from postsim.report import _inference_work
+
+        with tempfile.TemporaryDirectory() as temporary:
+            output = Path(temporary)
+            root = output / "generation/inputs/workload/model"
+            inference = {"batches": []}
+            for name, ranks in (("dp_0_batch0", (0, 1)), ("dp_0_batch1", (0, 1)),
+                                ("instance2_batch0", (2,)), ("event_handler", (3,))):
+                folder = root / name
+                folder.mkdir(parents=True)
+                for rank in ranks:
+                    nodes = [Node(id=1, type=COMP_NODE, duration_micros=25),
+                             Node(id=2, type=COMP_NODE, duration_micros=5),
+                             Node(id=3, type=COMM_COLL_NODE), Node(id=4, type=MEM_LOAD_NODE),
+                             Node(id=5, type=MEM_STORE_NODE)]
+                    nodes[1].attr.add(name="is_cpu_op", bool_val=True)
+                    nodes[2].attr.add(name="comm_type", int64_val=ALL_TO_ALL)
+                    nodes[2].attr.add(name="comm_size", int64_val=32)
+                    nodes[3].attr.add(name="tensor_size", uint64_val=64)
+                    nodes[4].attr.add(name="tensor_size", uint64_val=128)
+                    with (folder / f"llm.{rank}.et").open("wb") as stream:
+                        encodeMessage(stream, GlobalMetadata())
+                        for node in nodes:
+                            encodeMessage(stream, node)
+                if name != "event_handler":
+                    inference["batches"].append({"host_services": [
+                        {"rank": rank, "service_ns": 50, "overlapped_ns": 45} for rank in ranks]})
+            work = _inference_work(output, inference, "generation")
+            self.assertEqual(work["rank_graphs"], 5)
+            self.assertEqual(set(work["by_rank"]), {"0", "1", "2"})
+            self.assertEqual(work["by_rank"]["0"], {"nodes": 10, "gpu_compute_service_ns": 50,
+                "host_service_ns": 100, "collective_payload_bytes": {"all_to_all": 64},
+                "memory_transfer_bytes": 384})
+            self.assertEqual(work["by_rank"]["2"]["nodes"], 5)
+            self.assertIs(_inference_work(Path("not_retained"), {"work": work}, "generation"), work)
+
     def test_node_memory_updates_include_released_views_without_unrelated_devices(self):
         simulator = object.__new__(Simulator)
         simulator.backend = SimpleNamespace(now_ns=0)
@@ -71,11 +111,13 @@ class ReportTests(unittest.TestCase):
     def test_completed_windows_and_capacity_failure_are_explicit(self):
         with tempfile.TemporaryDirectory() as temporary:
             output = Path(temporary)
-            (output / "training").mkdir()
-            (output / "training/graph_0000.txt").write_text(
-                "POSTSIM_DAG_V4 2 4 1 1\n0 10 0\n0 1 2 0 1\n"
-                "1 0 compute 40 0 -1 -1 -1 0 0 0\n2 1 compute 40 0 -1 -1 -1 0 0 0\n"
-                "3 0 all_gather 0 16 0 0 0 0 1 1 0\n4 1 transfer 0 32 -1 -1 -1 0 1 2 1 0\n")
+            (output / "training/run_0000").mkdir(parents=True)
+            (output / "training/run_0000/summary.json").write_text(json.dumps({"work": {
+                "status": "available", "graphs": 1, "by_rank": {
+                    "0": {"nodes": 2, "gpu_compute_service_ns": 40, "host_service_ns": 0,
+                          "collective_payload_bytes": {"all_gather": 16}, "memory_transfer_bytes": 0},
+                    "1": {"nodes": 2, "gpu_compute_service_ns": 40, "host_service_ns": 0,
+                          "collective_payload_bytes": {}, "memory_transfer_bytes": 32}}}}))
             summary = {"version": "test", "status": "completed", "diagnosis": None, "scope": "test",
                        "total_ns": 300, "completed_rounds": 1, "limitations": [],
                        "storage": {"used_bytes": {"gpu:0": 20}, "peak_bytes": {"gpu:0": 70}},

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 
 from ..contracts import Completion, ExecutionPlan
 from ..errors import CoverageMissing, StateConflict, Unsupported
+from ..report import _add_work, _inference_node_counter, _work_record
 from ..serving_communication import prepare_communication
 from ..serving_vision import VisionRequests
 from ..vision import vision_layout
@@ -42,18 +43,21 @@ def serving_context(repository, model_config_root=None, profile_root=None):
                 os.environ[name] = value
 
 
-def _add_host_services(prefix, ranks, graph_mode, delays, overlap_ns):
+def _add_host_services(prefix, ranks, graph_mode, delays, overlap_ns, work=None):
     """Put submissions on ASTRA's existing CPU slot, retaining GPU dependencies.
 
     The frontend supports one async batch of lookahead. ``overlap_ns`` is
     work already performed by that same submission thread while the previous
     GPU batch ran; only the unhidden service remains on this graph's clock.
+    Collect work during this parse; without host presets, leave the graph untouched.
     """
     from chakra.schema.protobuf.et_def_pb2 import COMP_NODE, MEM_LOAD_NODE, MEM_STORE_NODE, GlobalMetadata, Node
     from chakra.src.third_party.utils.protolib import decodeMessage, encodeMessage
 
     records = []
+    count_node = _inference_node_counter() if work is not None else None
     for rank in ranks:
+        totals = work["by_rank"].setdefault(str(rank), _work_record()) if work is not None else None
         path = Path(f"{prefix}.{rank}.et")
         with path.open("rb") as stream:
             metadata = GlobalMetadata()
@@ -61,8 +65,15 @@ def _add_host_services(prefix, ranks, graph_mode, delays, overlap_ns):
             nodes = []
             node = Node()
             while decodeMessage(stream, node):
-                nodes.append(node)
+                if count_node is not None:
+                    count_node(totals, node)
+                if delays is not None:
+                    nodes.append(node)
                 node = Node()
+        if work is not None:
+            work["rank_graphs"] += 1
+        if delays is None:
+            continue
         identifier = max(node.id for node in nodes) + 1
         output, host_tail, service_ns, submissions = [], None, 0, 0
 
@@ -76,6 +87,9 @@ def _add_host_services(prefix, ranks, graph_mode, delays, overlap_ns):
             node.attr.add(name="is_cpu_op", bool_val=True)
             node.attr.add(name="num_ops", int64_val=0)
             output.append(node)
+            if work is not None:
+                # Keep service work distinct from the lookahead-clipped duration.
+                _add_work(totals, "host", duration)
             identifier += 1
             host_tail = node.id
             return node.id
@@ -132,6 +146,7 @@ class LLMServingSimInference:
         self.media_inputs = None
         self.storage = None
         self.batches = []
+        self.work = {"status": "available", "rank_graphs": 0, "by_rank": {}}
         self.requests = []
         self.bootstrap = None
         self.prompt_tokens = self.generated_tokens = 0
@@ -185,6 +200,8 @@ class LLMServingSimInference:
                        and self.frontend.num_experts(architecture) else ("replica", inst["instance_id"]))
                 groups.setdefault(key, []).append(inst["instance_id"])
             self.group_members = {index: tuple(members) for members in groups.values() for index in members}
+            self.rank_members = {index: frozenset(ranks) for index, ranks in self.instance_ranks.items()}
+            self.rank_set = frozenset(self.ranks)
             self.engine_dp_size = config.get("serving_data_parallel_size", 1)
             if len(self.instances) % self.engine_dp_size:
                 raise Unsupported("Generation pool must contain complete vLLM engine DP replicas")
@@ -377,7 +394,7 @@ class LLMServingSimInference:
                         batch = running.pop(rank)
                         entry = active[index]
                         entry["ends"][rank] = current
-                        if set(entry["ends"]) == set(self.instance_ranks[index]):
+                        if entry["ends"].keys() == self.rank_members[index]:
                             # A TP batch retires only after every rank, not merely
                             # the first/last rank checked by upstream PP logic.
                             finished = []
@@ -412,7 +429,7 @@ class LLMServingSimInference:
                         # earlier peer solely to mark it done would add ASTRA's
                         # idle 1 ms quantum after all real work had finished.
                         drained.update(r for i in members for r in self.instance_ranks[i] if r in observed and r not in running)
-                        if drained == set(self.ranks):
+                        if drained == self.rank_set:
                             return None
                         return "done"
                     existing = active.get(index)
@@ -449,11 +466,11 @@ class LLMServingSimInference:
                         _, total, minimum = self.frontend._pad_dp_round(round_batches, self.runtimes)
                         workload_name = (f"{self.instances[index]['hardware']}/{self.instances[index]['model_name']}/"
                                          f"dp_{members[0]}_batch{active[members[0]]['batch'].batch_id}") if len(members) > 1 else None
+                        dp_tokens = tuple(active[j]["batch"].total_len for j in members) if len(members) > 1 else ()
                         for dp_rank, i in enumerate(members):
                             prefix, record = self._make_batch_graph(plan, active[i]["batch"], i, current,
                                 next_host_start, identifiers, workload_name=workload_name,
-                                dp_rank=dp_rank, dp_tokens=tuple(active[j]["batch"].total_len for j in members)
-                                if len(members) > 1 else (), dp_total=total, dp_minimum=minimum)
+                                dp_rank=dp_rank, dp_tokens=dp_tokens, dp_total=total, dp_minimum=minimum)
                             active[i].update(prefix=prefix, record=record)
                     if active[index]["prefix"] is None:
                         return "pass -1"
@@ -512,10 +529,10 @@ class LLMServingSimInference:
             self.instance_ranks[index][0], workload_name=workload_name, inputs_root=str(self.output / "inputs"), trace=trace)
         prefix = Path(self.frontend.get_workload(batch, inst["hardware"], index,
             workload_name=workload_name, inputs_root=str(self.output / "inputs")))
+        host_start = next_host_start[index] if c["async_scheduling"] else current
+        hosts = _add_host_services(prefix, self.instance_ranks[index], batch.cudagraph_mode,
+                                  self.host_delays_ns, max(current-host_start,0), self.work)
         if self.host_delays_ns is not None:
-            host_start = next_host_start[index] if c["async_scheduling"] else current
-            hosts = _add_host_services(prefix, self.instance_ranks[index], batch.cudagraph_mode,
-                                      self.host_delays_ns, max(current-host_start,0))
             next_host_start[index] = max(current,host_start+max(r["service_ns"] for r in hosts))
             record["host_services"] = hosts
         self.batches.append(record)
@@ -554,6 +571,7 @@ class LLMServingSimInference:
                 "enable_prefix_caching", "async_scheduling", "npu_memory_utilization")}} for index in self.schedulers],
             "prompt_tokens": self.prompt_tokens, "generated_tokens": self.generated_tokens,
             "requests": self.requests, "batches": self.batches,
+            "work": self.work,
             "round_peak_bytes": self.round_peak_bytes,
             "memory": {"capacity_owner": "PostSim.StorageLedger", "page_owner": "LLMServingSim.MemoryModel",
                 "byte_scope": "Per replica TP rank; the ledger reserves weights/KV on every rank",
