@@ -19,6 +19,8 @@ LICENSE file in the root directory of this source tree.
 #include <cmath>
 #include <filesystem>
 #include <stdexcept>
+#include <deque>
+#include "../../../../../../simai/astra-sim-alibabacloud/astra-sim/workload/PostSimHostTransfers.hh"
 
 using namespace AstraSim;
 using namespace Analytical;
@@ -29,6 +31,36 @@ using namespace NetworkAnalyticalCongestionUnaware;
 using namespace std;
 using json = nlohmann::json;
 
+struct KVTransferCompletion {
+    long long id;
+    size_t outstanding;
+    long long* state_generation;
+};
+
+static void complete_kv_message(void* argument) {
+    std::unique_ptr<std::shared_ptr<KVTransferCompletion>> owner(
+        static_cast<std::shared_ptr<KVTransferCompletion>*>(argument));
+    auto& transfer = **owner;
+    if (--transfer.outstanding == 0) {
+        ++*transfer.state_generation;
+        std::cout << "PostSimTransfer " << transfer.id << " " << Sys::boostedTick() << std::endl;
+    }
+}
+
+// Cancellable timers use the native queue; no secondary simulation clock.
+static void complete_timer(void* argument) {
+    std::unique_ptr<std::function<void()>> callback(static_cast<std::function<void()>*>(argument));
+    (*callback)();
+}
+
+static PostSim::HostTransfers::Cancel schedule_timer(
+        const std::shared_ptr<EventQueue>& queue, int64_t delay, std::function<void()> callback) {
+    auto* pending = new std::function<void()>(std::move(callback));
+    queue->schedule_event(queue->get_current_time() + delay, complete_timer, pending);
+    return [queue, pending]() {
+        if (queue->cancel_event(complete_timer, pending)) delete pending;
+    };
+}
 
 static std::string save_json_to_tmp(const json& j, const std::string& name) {
   const char* dir = "tmp__mem";
@@ -335,6 +367,92 @@ int main(int argc, char* argv[]) {
     std::vector<long long> last_reported_iter(npus_count, -1);
     long long state_gen = 0;
     long long unasked_rounds = 0;
+    int transfer_tag = 100000000;
+
+    PostSim::HostTransfers host_transfers(
+        [&]() { return event_queue->get_current_time(); },
+        [&](int64_t delay, std::function<void()> callback) {
+            return schedule_timer(event_queue, delay, std::move(callback));
+        });
+    std::map<std::string, int> host_links;
+    struct MediaCast { long long id; int64_t duration; };
+    std::vector<std::deque<MediaCast>> media_casts(npus_count);
+    std::function<void(int)> start_cast;
+    start_cast = [&](int rank) {
+        const auto cast = media_casts[rank].front();
+        std::cout << "PostSimMedia cast " << cast.id << " " << Sys::boostedTick() << std::endl;
+        schedule_timer(event_queue, cast.duration, [&, rank, cast]() {
+            std::cout << "PostSimMedia complete " << cast.id << " " << Sys::boostedTick() << std::endl;
+            ++state_gen;
+            media_casts[rank].pop_front();
+            if (!media_casts[rank].empty()) start_cast(rank);
+        });
+    };
+
+    // A KV handoff uses the same native send/recv API as Chakra P2P nodes,
+    // independently of a rank's current compute graph. No extra GPU slot or
+    // synthetic rank is introduced. The frontend owns buffer readiness.
+    auto read_command = [&]() {
+      std::string command;
+      while (std::getline(std::cin, command)) {
+        if (command.rfind("media ", 0) == 0) {
+          const auto spec = json::parse(command.substr(6));
+          const int rank = spec.at("rank").get<int>();
+          const auto bytes = spec.at("bytes").get<uint64_t>();
+          const auto cast = spec.at("cast_ns").get<int64_t>();
+          if (rank < 0 || rank >= npus_count || bytes == 0 || cast < 0
+              || !systems[rank]->workload->is_finished)
+            throw std::runtime_error("Media preparation requires an idle rank and valid costs");
+          std::vector<int> path;
+          for (const auto& link : spec.at("path")) {
+            const auto name = link.get<std::string>();
+            auto inserted = host_links.emplace(name, host_links.size());
+            const auto& resource = spec.at("resources").at(name);
+            host_transfers.configure(inserted.first->second,
+                resource.at("bandwidth_bytes_per_s").get<double>() / 1e9,
+                resource.at("latency_ns").get<int64_t>());
+            path.push_back(inserted.first->second);
+          }
+          if (path.empty()) throw std::runtime_error("Media upload needs a host path");
+          const auto id = spec.at("id").get<long long>();
+          schedule_timer(event_queue, host_transfers.latency(path), [&, rank, id, bytes, cast, path]() {
+            host_transfers.start(bytes, path, [&, rank, id, cast]() {
+              std::cout << "PostSimMedia uploaded " << id << " " << Sys::boostedTick() << std::endl;
+              const bool idle = media_casts[rank].empty();
+              media_casts[rank].push_back({id, cast});
+              if (idle) start_cast(rank);
+            });
+          });
+          continue;
+        }
+        if (command.rfind("transfer ", 0) != 0) return command;
+        const auto spec = json::parse(command.substr(9));
+        const auto& messages = spec.at("messages");
+        if (!messages.is_array() || messages.empty())
+          throw std::runtime_error("KV transfer needs at least one message");
+        auto completion = std::make_shared<KVTransferCompletion>(KVTransferCompletion{
+            spec.at("id").get<long long>(), messages.size() * 2, &state_gen});
+        for (const auto& message : messages) {
+          const int src = message.at(0).get<int>(), dst = message.at(1).get<int>();
+          const auto bytes = message.at(2).get<uint64_t>();
+          if (src < 0 || src >= npus_count || dst < 0 || dst >= npus_count || src == dst || bytes == 0
+              || transfer_tag >= Sys::FrontEndSendRecvType::COLLECTIVE)
+            throw std::runtime_error("Invalid KV transfer endpoints, bytes or tag");
+          sim_request request{};
+          request.srcRank = src;
+          request.dstRank = dst;
+          request.reqType = UINT8;
+          systems[dst]->front_end_sim_recv(0, Sys::dummy_data, bytes, UINT8, src, transfer_tag,
+              &request, Sys::FrontEndSendRecvType::NATIVE, complete_kv_message,
+              new std::shared_ptr<KVTransferCompletion>(completion));
+          systems[src]->front_end_sim_send(0, Sys::dummy_data, bytes, UINT8, dst, transfer_tag,
+              &request, Sys::FrontEndSendRecvType::NATIVE, complete_kv_message,
+              new std::shared_ptr<KVTransferCompletion>(completion));
+          ++transfer_tag;
+        }
+      }
+      return std::string("exit");
+    };
 
     auto askable = [&](int npu_id) {
       if (pass_gen[npu_id] < 0) {
@@ -409,8 +527,7 @@ int main(int argc, char* argv[]) {
           systems[npu_id]->workload->report();
           AstraSim::LoggerFactory::get_logger("workload")->info("Waiting");
 
-          std::string new_filename;
-          std::getline(std::cin, new_filename);
+          std::string new_filename = read_command();
 
           if (new_filename.rfind("pass", 0) == 0) {
             // Nothing to run. Do not ask again until the frontend's answer
@@ -495,8 +612,7 @@ int main(int argc, char* argv[]) {
           systems[npu_id]->workload->report();
           AstraSim::LoggerFactory::get_logger("workload")->info("Waiting");
 
-          std::string new_filename;
-          std::getline(std::cin, new_filename);
+          std::string new_filename = read_command();
 
           if (new_filename.rfind("pass", 0) == 0) {
             // Nothing to run. Do not ask again until the frontend's answer

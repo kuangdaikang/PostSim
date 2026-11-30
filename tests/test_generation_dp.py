@@ -41,7 +41,7 @@ class GenerationDPTests(unittest.TestCase):
         if moe and model_config is None:
             architecture.update(model_type='qwen3_moe', num_experts=8, num_experts_per_tok=2,
                 moe_intermediate_size=32, decoder_sparse_step=1, mlp_only_layers=[], norm_topk_prob=True)
-        model_name='postsim-test/dp-tiny-qwen'
+        model_name='postsim-test/dp-tiny-moe' if moe else 'postsim-test/dp-tiny-qwen'
         model_path=directory/'models'/f'{model_name}.json'
         model_path.parent.mkdir(parents=True)
         model_path.write_text(json.dumps(architecture))

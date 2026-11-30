@@ -4,6 +4,7 @@ import math
 from .contracts import ExecutionPlan, NodeState, Operation
 from .errors import CoverageMissing, Unsupported
 from .training_state import FSDP2StorageLayout
+from .serving_deployment import publication_target
 
 
 class TransitionCosts:
@@ -34,22 +35,26 @@ class RolloutResidency:
         self.weight_bytes, self.kv_pool_bytes = weight_bytes, kv_pool_bytes
         if self.ranks != tuple(range(len(self.ranks))) or not self.ranks:
             raise ValueError("Rollout residency needs contiguous GPU ranks")
-        if any(type(n) is not int or n < 1 for n in (weight_bytes, kv_pool_bytes)):
-            raise ValueError("Weights and fixed KV pool need positive byte sizes")
-        if type(static_buffer_bytes) is not int or static_buffer_bytes < 0:
-            raise ValueError("Static rollout buffers need nonnegative byte sizes")
-        self.static_buffer_bytes = static_buffer_bytes
+        self.weight_bytes_by_rank = self._sizes(weight_bytes)
+        self.kv_pool_bytes_by_rank = self._sizes(kv_pool_bytes)
+        self.static_buffer_bytes_by_rank = self._sizes(static_buffer_bytes, minimum=0)
         self.weight_views = (("rollout_weights",) if len(self.ranks) == 1 else
                              tuple(f"rollout_weights:r{r}" for r in self.ranks))
         self.kv_views = tuple(f"rollout_kv:r{r}" for r in self.ranks)
-        self.static_views = tuple(f"rollout_static:r{r}" for r in self.ranks) if static_buffer_bytes else ()
+        self.static_views = tuple(f"rollout_static:r{r}" for r in self.ranks) if any(self.static_buffer_bytes_by_rank.values()) else ()
+
+    def _sizes(self, value, minimum=1):
+        sizes = value if isinstance(value, dict) else dict.fromkeys(self.ranks, value)
+        if set(sizes) != set(self.ranks) or any(type(n) is not int or n < minimum for n in sizes.values()):
+            raise ValueError("Residency sizes must cover all ranks with valid byte counts")
+        return dict(sizes)
 
     def wake_state(self, rank, owner, *, weights=False, kv=False):
         memory, bindings = [], []
-        entries = [(weights, self.weight_views[rank], self.weight_bytes),
-                   (kv, self.kv_views[rank], self.kv_pool_bytes)]
+        entries = [(weights, self.weight_views[rank], self.weight_bytes_by_rank[rank]),
+                   (kv, self.kv_views[rank], self.kv_pool_bytes_by_rank[rank])]
         if self.static_views:
-            entries.append((weights, self.static_views[rank], self.static_buffer_bytes))
+            entries.append((weights, self.static_views[rank], self.static_buffer_bytes_by_rank[rank]))
         for enabled, view, size in entries:
             if enabled:
                 allocation = f"{owner}:{view}"
@@ -60,8 +65,9 @@ class RolloutResidency:
     def initial_allocations(self):
         return tuple({"id": view, "device": f"gpu:{rank}", "bytes": size, "views": [view]}
                      for rank in self.ranks for view, size in (
-                         (self.weight_views[rank], self.weight_bytes), (self.kv_views[rank], self.kv_pool_bytes),
-                         *(((self.static_views[rank], self.static_buffer_bytes),) if self.static_views else ())))
+                         (self.weight_views[rank], self.weight_bytes_by_rank[rank]),
+                         (self.kv_views[rank], self.kv_pool_bytes_by_rank[rank]),
+                         *(((self.static_views[rank], self.static_buffer_bytes_by_rank[rank]),) if self.static_views else ())))
 
 
 class RolloutSleepModel:
@@ -168,8 +174,13 @@ class FSDP2PublicationModel:
                 or config["dtype"] != "bfloat16" or config["layered_summon"]
                 or source["settings"]["parameter_offload"]):
             raise Unsupported("Publication currently models naive CUDA IPC, level-2 sleep and resident actor shards")
-        self.tp = Qwen3TPWeightLayout(source, config["tensor_parallel_size"])
-        if (tuple(range(source["ranks"])) != residency.ranks or self.tp.weight_bytes != residency.weight_bytes):
+        layouts = {tp: Qwen3TPWeightLayout(source, tp) for tp in
+                   {publication_target(source, rank)["tp"] for rank in residency.ranks}}
+        self.target_layouts = {rank: layouts[publication_target(source, rank)["tp"]] for rank in residency.ranks}
+        self.tp = self.target_layouts[0]
+        if (tuple(range(source["ranks"])) != residency.ranks or any(
+                layout.weight_bytes != residency.weight_bytes_by_rank[rank]
+                for rank, layout in self.target_layouts.items())):
             raise ValueError("Rollout residency must match the same model and TP weight layout")
         self.source, self.costs, self.cost_provenance = source, costs, cost_provenance
         self.transitions = transition_costs or TransitionCosts()
@@ -196,6 +207,7 @@ class FSDP2PublicationModel:
             raise Unsupported("FSDP2PublicationModel implements weight publication only")
         operations = []
         for rank in self.residency.ranks:
+            target = self.target_layouts[rank]
             prefix, device = f"{command.command_id}/r{rank}", f"gpu:{rank}"
             tail, host_tail, pending, offset, flush_index = None, None, [], 0, 0
             bucket, weight = prefix + ":bucket", self.residency.weight_views[rank]
@@ -219,7 +231,7 @@ class FSDP2PublicationModel:
 
             def load(names, view, *, release=False):
                 nonlocal flush_index, host_tail
-                count = sum(self.tp.target_numel[name] for name in names)
+                count = sum(target.target_numel[name] for name in names)
                 # Metadata/IPC setup follows ready packed weights; receiver GPU
                 # loading and its completion wait remain in the existing chain.
                 node(f"ipc_dispatch{flush_index}", self.transitions["publication_ipc_dispatch"], kind="host")
@@ -240,13 +252,13 @@ class FSDP2PublicationModel:
             node("actor_cache_release", self.transitions["actor_cache_release"], kind="host")
             node("wake_weights", self.transitions["wake_weights"], kind="host",
                  state=self.residency.wake_state(rank, prefix, weights=True))
-            if rank % self.source["publication"]["tensor_parallel_size"] == 0:
+            if publication_target(self.source, rank)["tp_leader"]:
                 node("start_receiver_rpc", self.transitions["publication_ipc_dispatch"], kind="host")
             node("allocate_bucket", self.transitions["publication_bucket_prepare"], kind="host",
                  state=NodeState(memory=((bucket, device, self.bucket_bytes),),
                                  completed_bindings=((bucket, bucket),)))
-            for index, name in enumerate(self.tp.order):
-                tensor = self.tp.tensors[name]
+            for index, name in enumerate(target.order):
+                tensor = target.tensors[name]
                 count, full = math.prod(tensor["shape"]), f"{prefix}:full{index}"
                 source_view = self.layout.view(rank, "parameter", name)
                 # full_tensor() waits on CUDA streams, not the CPU. Only IPC
@@ -280,7 +292,7 @@ class FSDP2PublicationModel:
                 node("final_empty_dispatch", self.transitions["publication_ipc_dispatch"], kind="host")
             node("release_bucket", self.transitions["publication_cleanup"], kind="host",
                  state=NodeState(write_views=(bucket,), released_views=(bucket,)))
-            if rank % self.source["publication"]["tensor_parallel_size"] == 0:
+            if publication_target(self.source, rank)["tp_leader"]:
                 # The receiver future adds a dependency, not a second service.
                 # Its cross-rank join is approximated by the existing final
                 # barrier; no extra collective or RPC-wait constant is inserted.
@@ -301,10 +313,13 @@ def publication_cost_keys(source):
     if "publication" not in source:
         return ()
     config = source["publication"]
-    layout = Qwen3TPWeightLayout(source, config["tensor_parallel_size"])
+    layouts = [Qwen3TPWeightLayout(source, tp) for tp in sorted(
+        {publication_target(source, rank)["tp"] for rank in range(source["ranks"])})]
+    layout = layouts[0]
     bucket, pending, offset, keys = config["bucket_bytes"], [], 0, []
     def load(names):
-        keys.append(("vllm_ipc_load_fp32_bf16", "fp32", (sum(layout.target_numel[n] for n in names),), ()))
+        for target in layouts:
+            keys.append(("vllm_ipc_load_fp32_bf16", "fp32", (sum(target.target_numel[n] for n in names),), ()))
     for name in layout.order:
         count = math.prod(layout.tensors[name]["shape"])
         if pending and offset + count * 4 > bucket:

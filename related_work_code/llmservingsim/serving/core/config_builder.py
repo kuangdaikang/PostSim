@@ -210,6 +210,22 @@ def _resolve_dp_groups(all_instances):
             m["tp_dim"] = tp_dim
             m["ep_dim"] = ep_dim
 
+    if any("ranks" in inst for inst in all_instances):
+        if not all("ranks" in inst for inst in all_instances):
+            raise ValueError("Explicit placement requires ranks on every instance")
+        ranks = [rank for inst in all_instances for rank in inst["ranks"]]
+        if (sorted(ranks) != list(range(len(ranks)))
+                or any(len(inst["ranks"]) != inst["num_npus"] or inst["pp_size"] != 1
+                       for inst in all_instances)):
+            raise ValueError("Explicit TP/EP placement must partition physical ranks without PP")
+        for index, inst in enumerate(all_instances):
+            if inst.get("dp_group") is None:
+                inst.update(dp_group_size=1, local_ep=inst["ep_size"], ep_total=inst["ep_size"])
+            inst["tp_dim"] = f"tp_{index}"
+            inst["ep_dim"] = (f"ep_{inst['dp_group']}" if inst["dp_group_size"] > 1
+                              and inst["ep_total"] > 1 else inst["tp_dim"])
+        return
+
     # Non-DP instances. Independent multi-instance configs still use a
     # multi-dimensional topology ([tp_size, num_groups]); local collectives
     # must be scoped to dim 0 so they do not cross instance/PP groups.
@@ -233,6 +249,9 @@ def _resolve_dp_groups(all_instances):
 
 def _compute_network_dims(instances):
     """Infer ASTRA-Sim topology dimensions from resolved instances."""
+    if all("ranks" in inst for inst in instances):
+        # Explicit communicators carry logical groups; physical edges own timing.
+        return [sum(inst["num_npus"] for inst in instances)]
     dp_groups = {}
     for inst in instances:
         dg = inst.get("dp_group")
@@ -649,7 +668,7 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
             # Add sender NPUs in prefill instance
             effective_npus = num_npus
             if pd_type == "prefill":
-                effective_npus = num_npus * 2
+                effective_npus = num_npus if instance.get("pd_handoff") == "request" else num_npus * 2
                 prefill_instance.append(instance_id)
             elif pd_type == "decode":
                 decode_instance.append(instance_id)
@@ -725,7 +744,7 @@ def build_cluster_config(astra_sim, cluster_config_path, enable_local_offloading
         node_id += 1
 
     total_npu = sum(
-        inst["num_npus"] if inst["pd_type"] != "prefill"
+        inst["num_npus"] if inst["pd_type"] != "prefill" or inst.get("pd_handoff") == "request"
         else inst["num_npus"] * 2
         for inst in total_instances
     )

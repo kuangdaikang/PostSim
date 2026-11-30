@@ -33,3 +33,13 @@ void EventList::invoke_events() noexcept {
         events.pop_front();
     }
 }
+
+bool EventList::cancel_event(Callback callback, CallbackArg argument) noexcept {
+    for (auto it = events.begin(); it != events.end(); ++it) {
+        if (it->get_handler_arg() == std::make_pair(callback, argument)) {
+            events.erase(it);
+            return true;
+        }
+    }
+    return false;
+}

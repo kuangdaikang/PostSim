@@ -1366,7 +1366,7 @@ def _emit_layer(ctx, bctx, layer_name, lines, power_acc, batch_tag='NONE', layer
         if wt_loc != 'LOCAL':
             power_acc.dram_weight_bytes += wt
         if comm_size > 0:
-            collective = comm_type.split(':', 1)[0].lower()
+            collective = comm_type.split(':', 1)[0].split('@', 1)[0].lower()
             if collective == 'none':
                 # Point-to-point (the P/D KV send): the bytes cross the link once,
                 # with no ring amplification.
@@ -1430,6 +1430,8 @@ def _with_dim(comm_type, involved_dim):
     """Encode involved_dim into comm_type string: 'ALLREDUCE' + [T,F] -> 'ALLREDUCE:1,0'."""
     if involved_dim is None or comm_type == 'NONE':
         return comm_type
+    if isinstance(involved_dim, str):
+        return f"{comm_type}@{involved_dim}"
     dim_str = ','.join('1' if d else '0' for d in involved_dim)
     return f"{comm_type}:{dim_str}"
 

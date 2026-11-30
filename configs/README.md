@@ -50,6 +50,8 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 
 当前工作负载仍显式提供各 epoch 的 minibatch 顺序，需设置 `actor.shuffle=false`。`ppo_mini_batch_size` 按 verl 口径填写 prompt 数，乘以 `rollout.n` 后等于一个 minibatch 的响应样本数；GRPO 示例为 `2 × 4 = 8`。生成 TP 显式使用 `actor_rollout_ref.rollout.tensor_model_parallel_size`，不再隐式等于整机卡数；PPO 四卡、TP2 对应两个生成副本。示例轨迹已经经过均衡，故 `trainer.balance_batch=false`，避免再次重排。
 
+上述示例继续使用合置生成。稠密/MoE/VLM 及固定规划的策略任务可通过 `generation.deployment` 明确指定 P/D 的物理 rank、TP/EP 和各池运行参数，格式见 [PD 分离部署](../README.md#pd-分离部署)。PD 的实际生成与发布布局由该字段确定；不填写时保持原有布局与行为。现有实验输入未因该扩展更改。
+
 [PPO 任务](models/qwen3_8b_ppo.json) 使用独立 Qwen3-8B critic、GAE 与正常同步顺序，actor/critic 分别准备微批及状态，共用资源池。该仓库示例复用既有样本长度，供配置和机制检查；PPO价值头及损失的主要算子已进入正式库。独立真机对照保存在工作区实验目录，不与此示例混为同一结果。四卡资源预算也不代表现有 TP2 生成通信曲线能直接用于 TP4；本例使用两个 TP2 副本。
 
 `trainer.critic_warmup` 按原生 verl 的 global step（从 1 开始）解释；例如设为 2 时只跳过第一轮 actor 更新。必要前向、critic 更新和发布保留，预热轮发布同一 actor 版本。
@@ -122,3 +124,5 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 该图默认使用 FlowSim；若改为 ns-3，须另补交换链路对应的 ECN 阈值。FlowSim 不要求这些未使用的包级参数。
 
 将任务换为 `models/qwen3_30b_a3b_megatron_ppo.json` 可运行相同八 rank 池上的 MoE PPO，critic 为独立 Qwen3-8B；两轮原生机制检查已通过；此拓扑的通信继续使用显式工程系数，不能视作新增真机硬件规格。
+
+VLM 的视觉编码与 P 合置，正常 D 不重做视觉；D 本地重算时复用同一媒体描述。规划中 `generation.deployment` 只划分策略 GPU 池，`planning.world_model_ranks` 和世界模型结构保持独立。P/D 两侧均使用完整权重与各自视觉 TP 布局，不增加 E 池配置。

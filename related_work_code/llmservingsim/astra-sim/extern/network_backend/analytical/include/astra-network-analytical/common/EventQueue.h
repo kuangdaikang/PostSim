@@ -59,6 +59,9 @@ class EventQueue {
      */
     void schedule_event(EventTime event_time, Callback callback, CallbackArg callback_arg) noexcept;
 
+    // Cancel only a pending timer, never the callback currently being invoked.
+    bool cancel_event(Callback callback, CallbackArg argument) noexcept;
+
   private:
     /// current time of the event queue
     EventTime current_time;

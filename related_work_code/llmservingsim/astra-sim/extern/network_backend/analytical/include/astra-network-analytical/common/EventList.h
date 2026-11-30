@@ -43,6 +43,9 @@ class EventList {
      */
     void invoke_events() noexcept;
 
+    bool cancel_event(Callback callback, CallbackArg argument) noexcept;
+    bool empty() const noexcept { return events.empty(); }
+
   private:
     /// event time of the event list
     EventTime event_time;

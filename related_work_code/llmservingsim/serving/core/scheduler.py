@@ -38,7 +38,7 @@ class Scheduler:
                  long_prefill_token_threshold=0, cxl_mem=0, ep_size=1, kv_cache_dtype='auto',
                  npu_memory_utilization=1.0, reserve_full_isl=True,
                  acceptance_model=None, async_scheduling=True,
-                 additional_weight_bytes=0, static_buffer_bytes=0):
+                 additional_weight_bytes=0, static_buffer_bytes=0, pd_handoff=None):
         self.model = model
         self.config = get_config(model)
         self.task = self.config.get("postsim_task", "generate")
@@ -57,6 +57,9 @@ class Scheduler:
         self.req_num = req_num
         self.start_npu = start_npu
         self.pd_type = pd_type
+        self.pd_handoff = pd_handoff
+        self.pending_handoffs = {}
+        self.receiving = {}
         self.enable_prefix_caching = enable_prefix_caching
         self.enable_prefix_sharing = enable_prefix_sharing
         self.enable_chunked_prefill = enable_chunked_prefill
@@ -654,7 +657,7 @@ class Scheduler:
         batch.end.append(sys)
         # A prefill instance also waits for its paired decode NPUs, which
         # receive the streamed KV.
-        last_npu = self.num_npus * (2 if self.pd_type == "prefill" else 1) - 1
+        last_npu = self.num_npus * (2 if self.pd_type == "prefill" and self.pd_handoff != "request" else 1) - 1
         if self.start_npu not in batch.end or (self.start_npu + last_npu) not in batch.end:
             return prompt_t, gen_t, end_reqs
 
@@ -701,6 +704,21 @@ class Scheduler:
                 if self.enable_prefix_caching:
                     self.kv.cache_blocks(req, req.num_computed_tokens)
                 if self.pd_type == "prefill":
+                    if self.pd_handoff == "request":
+                        req.num_tokens_reached += 1
+                        gen_t += 1
+                        self.running.remove(req)
+                        if req.num_tokens_reached >= req.output:
+                            self.kv.free(req)
+                            req.add_latency(finish)
+                            self._retire(req)
+                            self.done.append(req)
+                        else:
+                            # The source pages remain live until the receiver
+                            # confirms the actual request-level KV transfer.
+                            self.pending_handoffs[req.id] = req
+                        end_reqs.append(req)
+                        continue
                     # The prefill instance ran through lm_head and the sampler, so
                     # the first output token exists: advance the reached length or
                     # the decode instance receives a request with nothing left to
@@ -819,7 +837,29 @@ class Scheduler:
         self.running.append(req)
 
     def is_request_empty(self):
-        return not self.waiting and not self.running and not self.inflight
+        return not (self.waiting or self.running or self.inflight or self.pending_handoffs or self.receiving)
+
+    def reserve_decode(self, req):
+        """Reserve destination pages before submitting an external KV transfer."""
+        if len(self.running) + len(self.receiving) >= self.max_num_seqs:
+            return False
+        if self.reserve_full_isl and not self.kv.can_fit_full_sequence(req):
+            return False
+        if self.kv.allocate_slots(req, 1) is None:
+            return False
+        self.receiving[req.id] = req
+        return True
+
+    def complete_decode(self, req):
+        """Expose the received request to scheduling only after KV is ready."""
+        self.receiving.pop(req.id)
+        req.instance_id = self.instance_id
+        req.status = RequestStatus.RUNNING
+        self.running.append(req)
+
+    def release_prefill(self, req):
+        self.kv.free(req)
+        self.pending_handoffs.pop(req.id)
 
     def print_result(self):
         # Extract ttft, tpot, and itl values from the completed requests

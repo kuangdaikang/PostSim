@@ -235,6 +235,26 @@ def build_report(directory, summary, config, events):
         metrics[f"peak_{kind}_pool_gib"] = max(peaks) / 2**30 if peaks else None
     for name in ("capacity_blocks", "peak_used_blocks", "preemptions", "recompute_tokens"):
         metrics[f"kv_{name}"] = kv.get(name)
+    if generation.get("deployment") == "pd":
+        handoff = generation["kv_handoff"]
+        report["pd"] = {"kv_handoff": handoff, "pool_work": generation["pool_work"],
+                        "instances": generation["memory"]["instances"],
+                        "scope": "P, request KV transfer and D overlap; activity sums are not extra end-to-end time"}
+        metrics.update(pd_kv_transfer_bytes=handoff["bytes"], pd_kv_messages=handoff["message_count"],
+                       pd_kv_transfer_activity_s=handoff["transfer_activity_ns"] / 1e9,
+                       pd_capacity_wait_s=handoff["capacity_wait_ns"] / 1e9)
+        if generation.get('vision'):
+            report['pd']['vision'] = [dict(instance_id=instance['instance_id'], stage=instance['pd_stage'],
+                ranks=instance['ranks'], tensor_parallel_size=instance['tensor_parallel_size'],
+                encoded_media=sum(len(call['new_media']) for call in instance['calls']),
+                encoder_gpu_service_ns=sum(call['encoder_gpu_active_ns'] for call in instance['calls']),
+                peak_cache_bytes_per_rank=instance['peak_encoder_cache_bytes_per_rank'])
+                for instance in generation['vision']]
+            recoveries = [row for row in generation['media_input']['records']
+                          if row.get('reason') == 'decode_recompute']
+            report['pd']['media_recovery'] = dict(request_media_restores=len(recoveries),
+                transfer_bytes=sum(row['transfer_bytes'] for row in recoveries),
+                scope='D-local recomputation only; already included in media_input and generation work, not extra elapsed time')
     if "cost_basis" in config:
         report["cost_basis"] = config["cost_basis"]
         metrics["cost_mode"] = ("measured_reference_with_engineering_estimates"

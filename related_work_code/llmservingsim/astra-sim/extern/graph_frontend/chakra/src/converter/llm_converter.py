@@ -100,6 +100,8 @@ class Layer:
         'ALLTOALL'      -> ('ALLTOALL', None)
         'NONE'          -> ('NONE', None)
         """
+        if '@' in s:
+            return tuple(s.split('@', 1))
         if ':' in s:
             comm_type, dim_str = s.split(':', 1)
             involved_dim = [v == '1' for v in dim_str.split(',')]
@@ -248,7 +250,9 @@ class LLMConverter:
         node = self.get_node(f"COMM_COLL_NODE_{layer_name}_{comm_type}", COMM_COLL_NODE)
         node.attr.append(ChakraAttr(name="comm_type", int64_val=self.get_comm_type(comm_type)))
         node.attr.append(ChakraAttr(name="comm_size", int64_val=comm_size))
-        if involved_dim is not None:
+        if isinstance(involved_dim, str):
+            node.attr.append(ChakraAttr(name="pg_name", string_val=involved_dim))
+        elif involved_dim is not None:
             node.attr.append(ChakraAttr(name="involved_dim",
                                         bool_list=BoolList(values=involved_dim)))
         return node

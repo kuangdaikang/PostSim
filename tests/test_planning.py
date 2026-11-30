@@ -25,6 +25,7 @@ class NativePolicy:
     """A tiny native policy graph; LLMServingSim routing is tested separately."""
     ranks = (0, 1)
     view_prefix = 'rollout'
+    disaggregated = False
     instance_ranks = {0: (0, 1)}
 
     def __init__(self, backend):
@@ -58,6 +59,77 @@ class NativePolicy:
 @unittest.skipUnless(BINARY.is_file() and ASTRA.is_file() and importlib.util.find_spec("chakra"),
                      "Requires native SimAI/ASTRA and Chakra")
 class PlanningTests(unittest.TestCase):
+    def test_pd_policy_reuses_world_and_processor_dependencies_across_steps(self):
+        from test_frozen_vision import source_with_vision
+        from test_generation_dp import SyntheticLayers
+        from test_generation_pd import inference
+        from test_generation_pd_vision import VisionCosts
+        media = dict(media_id='video',kind='video',grid_thw=[1,2,2],token_spans=[[1,1]])
+        samples = [dict(sample_id=f's{i}',group_id=f'g{i//2}',prompt_tokens=8,output_tokens=3,media=[media])
+                   for i in range(4)]
+        round_ = dict(samples=samples,training=dict(epochs=[[[s['sample_id'] for s in samples]]]),
+            planning=[dict(sample_ids=['s0','s1'],world_calls=[dict(replica=0,
+                action_sample_ids=['s0','s1'],predicted_frames=2,consumers=[
+                    dict(request_index=i,sample_id=f's{i+2}',media_id='video') for i in range(2)])]),
+                dict(sample_ids=['s2','s3'],world_calls=[])])
+        work = Workload([round_,round_])
+        hardware = dict(transfer_resources={'host':dict(bandwidth_bytes_per_s=1e9,latency_ns=5)},
+            transfer_paths={str(r):['host'] for r in range(3)},cpu=dict(memory_bandwidth_bytes_per_s=1e9))
+        with tempfile.TemporaryDirectory() as temporary:
+            directory=Path(temporary)
+            provider=SyntheticLayers(); provider.costs=VisionCosts()
+            visual=source_with_vision()['model']['vision_config']
+            policy=inference(directory,[('prefill',(0,),1,1),('decode',(1,),1,1)],
+                vision_config=visual,cost_provider=provider)
+            inputs(directory,ranks=3)
+            native=SimAIDagBackend(SimAISimulation(BINARY),directory/'topology.txt',directory/'network.conf',
+                directory/'training',transfer_resources=hardware['transfer_resources'])
+            backend=SynchronousBackends(NativeAstraBackend(SERVING,directory/'backend',ranks=2,
+                configs=policy.configs,groups=policy.communication_groups),training_backend=native)
+            policy.backend=backend
+            policy.media_inputs=MediaInputs(policy,provider.costs,hardware['transfer_paths'])
+            database=CostDatabase.from_path(ROOT/'profiles/estimated/cost_database.json',
+                target_hardware=ROOT/'profiles/hardware/h200_nvl.json')
+            world=WorldModelInference(json.loads((ROOT/'configs/models/architectures/ivideogpt_bair_64_act_cond.json').read_text()),
+                repository=SERVING,provider=database.serving(sampling=database.serving_settings['baseline_sampling']),
+                output=directory/'world',submit_ns=10)
+            planning=PlanningGeneration(policy,work,world,hardware,dict(world_model_ranks=[2]),visual,10)
+            storage=StorageLedger({'cpu:0':2**20,'gpu:0':2**30,'gpu:1':2**30,'gpu:2':4*2**30})
+            allocations=planning.initial_allocations()+[
+                dict(id=view,device=f'gpu:{r}',bytes=size,views=[view]) for r in (0,1)
+                for view,size in ((policy.weight_views[r],policy.weight_bytes_by_rank[r]),
+                                  (policy.static_views[r],policy.static_buffer_bytes_by_rank[r]))]
+            for allocation in allocations:
+                storage.allocate(allocation['id'],allocation['device'],allocation['bytes'])
+                for view in allocation['views']: storage.bind(view,allocation['id'])
+            planning.attach_storage(storage)
+            try:
+                for round_id in range(2):
+                    outcomes=tuple(work.resolve(Request(s['sample_id'],s['group_id'],round_id,8,round_id,
+                        work.rounds[round_id].samples[i].media)) for i,s in enumerate(samples))
+                    command=Command(f'round{round_id}.generate','generate',round_id,tuple(s['sample_id'] for s in samples),round_id)
+                    plan,=planning.prepare(command,outcomes,{})
+                    planning.execute(plan,outcomes)
+                    rows=[r for r in planning.records if r['round_id']==round_id]
+                    first,second=[r for r in rows if r['kind']=='policy_generate']
+                    prediction=next(r for r in rows if r['kind']=='world_predict')
+                    processor=next(r for r in rows if r['kind']=='pixel_processor')
+                    self.assertGreaterEqual(prediction['start_ns'],first['end_ns'])
+                    self.assertGreaterEqual(processor['start_ns'],prediction['end_ns'])
+                    self.assertGreaterEqual(second['start_ns'],processor['end_ns'])
+                    self.assertTrue(planning.cpu_views)
+                    self.assertFalse(policy.media_inputs.pending)
+                    self.assertTrue(all(not v.media and not v.cache for v in policy.vision.values()))
+                    planning.release_round(round_id)
+                    self.assertEqual(storage.used('cpu:0'),0)
+                report=planning.report()
+                self.assertEqual(report['generated_tokens'],24)
+                self.assertEqual(len(report['kv_handoff']['requests']),8)
+                self.assertEqual(report['planning']['world_model_ranks'],(2,))
+                self.assertTrue(all(not b['vision']['new_media'] for b in report['batches'] if b['pd_stage']=='decode'))
+            finally:
+                backend.close()
+
     def test_replica_parallelism_input_dependencies_and_round_cleanup(self):
         media = dict(media_id="video", kind="video", grid_thw=[1, 2, 2], token_spans=[[1, 1]])
         samples = [dict(sample_id=f"s{i}", group_id=f"g{i // 2}", prompt_tokens=8,

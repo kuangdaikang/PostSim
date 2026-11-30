@@ -6,6 +6,7 @@ from pathlib import Path
 from .backends.fsdp2 import VerlFSDP2Source
 from .hardware import GPUHardware
 from .interconnect import interconnect_inputs
+from .serving_deployment import deployment_engines
 
 
 def policy_rank_count(task, total_ranks):
@@ -185,21 +186,37 @@ def prepare_sync_inputs(hardware, task, output):
     fields = {"max_num_seqs", "max_num_batched_tokens", "gpu_memory_utilization", "cudagraph",
               "block_size", "enable_chunked_prefill", "long_prefill_token_threshold",
               "reserve_full_isl", "async_scheduling", "dtype", "kv_cache_dtype"}
-    if set(generation) != fields:
-        raise ValueError(f"Task generation fields must be exactly {sorted(fields)}")
+    if set(generation) - {"deployment"} != fields:
+        raise ValueError(f"Task generation fields must be {sorted(fields)} plus optional deployment")
     if generation["dtype"] != source["publication"]["dtype"] or generation["dtype"] != "bfloat16":
         raise ValueError("The current training/publication path requires BF16 generation")
 
-    instance = _serving_instance(hardware, task["model_name"], generation, tp)
+    engines = deployment_engines(generation, source["publication"], ranks, moe=moe is not None)
+    disaggregated = "deployment" in generation
     # Physical edges are shared; native hardware.yaml supplies endpoint and scoped calibration.
     instances = []
-    for index in range(ranks // tp):
-        entry = deepcopy(instance)
-        if moe is not None:
-            entry["ep_size"] = ep
-            if engine_dp > 1:
-                entry["dp_group"] = f"rollout_server{index // engine_dp}"
-        instances.append(entry)
+    destinations = {}
+    for engine_id, engine in enumerate(engines):
+        local_tp, local_ep, members = engine["tp"], engine["ep"], engine["ranks"]
+        for start in range(0, len(members), local_tp):
+            entry = _serving_instance(hardware, task["model_name"], engine["settings"], local_tp)
+            entry["replica_group"] = f"rollout_server{engine_id}"
+            if moe is not None:
+                entry["ep_size"] = local_ep
+                if len(members) > local_tp:
+                    entry["dp_group"] = f"rollout_server{engine_id}"
+            if disaggregated:
+                entry.update(pd_type=engine["stage"], ranks=list(members[start:start + local_tp]),
+                             pd_handoff="request")
+                # The native scheduler resolves mem_util from the instance.
+                entry["npu_mem"]["mem_util"] = engine["settings"]["gpu_memory_utilization"]
+            instances.append(entry)
+        for offset, rank in enumerate(members):
+            destinations[str(rank)] = {"tp": local_tp, "ep": local_ep,
+                "expert_rank": offset % local_ep, "tp_leader": offset % local_tp == 0,
+                "engine_leader": offset == 0}
+    if disaggregated:
+        source["publication"]["destinations"] = destinations
     cluster = _serving_cluster(hardware, graph, ranks, instances)
     (output / "physical_cluster.json").write_text(json.dumps(cluster, indent=2) + "\n")
     (output / "physical_topology.txt").write_text(topology)

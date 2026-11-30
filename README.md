@@ -8,7 +8,7 @@ PostSim（Post-Training Simulator）是面向大模型后训练的算子级仿�
 |---|---|
 | 模型 | Qwen3/Llama类稠密结构、Qwen3-MoE、Qwen3-VL，以及策略模型调用iVideoGPT的固定规划流程 |
 | 训练 | FSDP2与verl Megatron；DP/TP/EP及其必需的内部切分规则，按实际算子和通信依赖展开 |
-| 生成与评分 | LLMServingSim原生调度、动态batch/KV、DP/TP与MoE EP；规则评分或独立文本/VLM标量奖励模型 |
+| 生成与评分 | LLMServingSim原生调度、动态batch/KV、DP/TP与MoE EP；稠密/MoE/VLM及规划策略支持合置或PD分离；规则评分或独立文本/VLM标量奖励模型 |
 | 视觉与规划 | 视觉编码、merger、DeepStack及视频编解码均展开到算子；世界模型自回归由LLMServingSim展开，完整世界模型算子图交SimAI执行 |
 | 跨阶段状态 | 参数、梯度、优化器、主要激活与KV的存活、准入、释放，以及训练—生成布局转换和发布 |
 
@@ -54,6 +54,38 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src \
 `--output`必须是新目录。该示例使用已有三轮GSM8K长度输入；仿真不加载模型权重，不启动Ray/vLLM真实引擎，也不占用GPU。启动时由固定的vendored verl v0.9.1生成参数布局、实际微批和resolved配置，保存到输出的`verl/`。Megatron路径会自动选择相应CPU准备环境。
 
 硬件文件提供设备、容量、拓扑、主机传输路径及训练通信设置；任务文件引用标准HF结构、本次负载和verl覆盖项。生成侧endpoint及适用的分类通信参数由LLMServingSim目标设备的`hardware.yaml`加载。后端安装路径与成本库路径属于运行环境，可用`--serving-repository`、`--simai-binary`、`--verl-repository`、`--verl-python`、`--cost-database`指定。字段和PPO/MoE/VLM/规划示例见[配置说明](configs/README.md)。
+
+## PD 分离部署
+
+不填写 `generation.deployment` 时保持原合置路径。启用 PD 时，在任务的 `generation` 中增加以下描述（示例为八卡 MoE；稠密模型的 EP 填 1）：
+
+```json
+"deployment": {
+  "mode": "pd",
+  "prefill": {
+    "replica_groups": [[0, 1, 2, 3]],
+    "tensor_parallel_size": 2,
+    "expert_parallel_size": 4,
+    "max_num_batched_tokens": 8192
+  },
+  "decode": {
+    "replica_groups": [[4, 5], [6, 7]],
+    "tensor_parallel_size": 2,
+    "expert_parallel_size": 2,
+    "max_num_batched_tokens": 1024
+  }
+}
+```
+
+每个 `replica_groups` 成员是一台逻辑生成引擎的物理 rank 列表，组内按 TP 连续切成调度副本，列表顺序同时定义专家归属。P/D 必须无重叠地覆盖策略 GPU 池；两侧可分别覆盖 batch、显存预算等已有运行参数，其余继承外层 `generation`。EP 取 1 或覆盖该引擎完整 TP×DP 组。KV dtype、块大小保持一致，TP 需整除 KV heads。
+
+P 完成请求的全部 prefill 并产生首个输出 token，该 token 包含在工作负载的输出长度中；其余 token 由 D 生成。D 先准入 KV，再按源/目标 TP 的 head 分片传输完整 KV 块；收到后才能 decode，源页同时释放。不同请求的 P、传输、D 可并行，网络继续使用原生 ASTRA 解析模型。P/D 分别计费权重与 KV，训练更新后按各自布局发布同一版本，继续正常同步 GRPO/PPO。
+
+VLM 的视觉编码与 P 合置。P 完成视觉与上下文计算后交接 KV，正常 D 只继续生成；两池仍按各自 TP 保留并发布完整模型权重。若 D 的 KV 被抢占，则在 D 本地按需上传媒体、转换并重算，其他实例继续执行。视觉权重、静态缓冲、特征缓存和工作区按实际实例计费，不要求两池 TP 或批次预算相同。
+
+固定规划只对策略 VLM 做 PD：每步策略生成排空后调用原部署的 iVideoGPT，经像素回传与 CPU processor 接到下一步 P。世界模型不拆 P/D，不新增跨步骤缓存或跨角色流水。请求仍使用原有 `media`（网格与 token 位置）和规划描述，无需填写另一套 PD 媒体输入。
+
+`report.json` 的关键指标增加 KV 传输字节、消息数、传输活动时间和准入等待，`pd` 部分保存两池布局、工作量及交接记录。活动时间可能重叠，不能直接相加成整程耗时。当前已通过 CPU 原生后端机制及两轮流程检查；PD 真机精度验证另行安排，动态流争用仍不在生成网络模型内。VLM 与规划策略也使用同一 PD 部署入口，神经评分保持原合置路径。
 
 ## 输出与检查
 

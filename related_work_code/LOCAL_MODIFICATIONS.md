@@ -1,6 +1,6 @@
 # 上游源码与本地改造
 
-本文件记录当前保留的接口、正确性修复和执行优化，不再逐次记录校准过程。来源、完整 commit 和许可证见 [VENDORED_SOURCES.md](VENDORED_SOURCES.md)；baseline 的输入与建模边界见 [BASELINE_PROTOCOL.md](BASELINE_PROTOCOL.md)。更新于 2026-11-19。
+本文件记录当前保留的接口、正确性修复和执行优化，不再逐次记录校准过程。来源、完整 commit 和许可证见 [VENDORED_SOURCES.md](VENDORED_SOURCES.md)；baseline 的输入与建模边界见 [BASELINE_PROTOCOL.md](BASELINE_PROTOCOL.md)。更新于 2026-11-29。
 
 PostSim 运行后端与独立 baseline 分开维护。`simai/`、`llmservingsim/`、`verl/` 等按普通源码快照管理；`realhf/`、`simai_baseline/`、`llmservingsim_baseline/` 保留独立 checkout，不以 PostSim 的扩展执行器替代原工具。
 
@@ -46,6 +46,14 @@ PostSim 运行后端与独立 baseline 分开维护。`simai/`、`llmservingsim/
 
 **模型扩展。** `moe_execution.py` 和 trace/config 入口支持外部算子成本、TP/engine-DP/EP 布局、必要内部序列切分及 ragged AG/RS。参考执行为 BF16 Triton 专家和均匀专家负载；按实际 gathered token、专家 assignment、padding 和复制展开 gate、routing、GEMM、激活、合并工作。独立 DP 引擎不加跨引擎屏障，EP 成员参加必要通信但不伪造请求或 KV。
 
+**请求级 PD。** `config_builder.py` 接收显式物理 rank 与独立 P/D 组；`trace_generator.py`、`moe_execution.py` 和 Chakra converter 以 `COMM@group` 绑定已有 `pg_name`，不增设虚拟接收 GPU。`scheduler.py` 在 prefill 完成后保留源 KV，接收端先预留页、收到完成事件后才调度 decode；首 token 由 P 产生。ASTRA `congestion_unaware/main.cc` 新增 `transfer`/`PostSimTransfer` IPC，调用原生 SEND/RECV 接口，在现有事件队列内与计算并行；未修改网络求解公式。未启用请求交接的上游与合置路径保持原行为。PostSim 侧统一管理路由、分片、两池驻留和发布，验证入口为 `test_generation_pd` 及合置回归。
+
+**VLM/规划 PD。** ASTRA `main.cc` 增加 `media`/`PostSimMedia` 通知，执行生成中途的 CPU→GPU 上传和 GPU 转换，保留其他实例的执行。主机链路的 max-min 共享算法从 `PostSimDag.cc` 原样抽到 `PostSimHostTransfers.hh`，SimAI 与 ASTRA 通过各自时钟/定时器调用同一实现；生成 collective/KV 的网络公式未改。ASTRA `EventQueue/EventList` 增加待执行定时器取消，用于重新分配传输带宽，避免失效定时器推进时钟。GPU 转换只提交到已空闲的 rank，该实例在转换完成前不发射模型图。PostSim 共用现有视觉算子展开、规划调用和双侧发布；验证见 `test_generation_pd_vision`、`test_planning`、`test_transfer_resources`。本次未修改 verl 或已有实验配置。
+
+请求级 PD 需要重建 ASTRA，并同步**实际 Python 环境中导入的** `chakra/src/converter/llm_converter.py`。本地环境已同步；本次 editable 安装遇到上游 `build_grpc` 配置错误，因此仅更新该已安装 converter 文件，未更换 protobuf 或其余依赖。
+
+VLM 媒体事件与共享主机传输实现更新后需同时重建 ASTRA 和 SimAI；此项不修改 Chakra 图格式，无需再次更新 converter。
+
 Qwen3-VL 首次消费媒体时插入视觉算子、实际 TP 通信及 DeepStack 工作；编码器预算与媒体 span 约束 prefill。输出可跨分块持有，在消费或抢占时释放；权重、非权重静态缓冲、动态编码输出和主要工作区分开记账。视觉前端和 iVideoGPT 编解码均查算子成本，旧整视觉/整世界调用成本入口已删除；iVideoGPT 自回归由 LLMServingSim 展开，完整图由 PostSim 的统一执行接口提交。
 
 `postsim_task=classify` 提供奖励模型的完整 prefill、LAST pooling、类型转换及标量头路径，不执行 decode、sampler 或 LM 词表头。纯文本与多模态均使用相应骨干和原有 KV 准入规则。
@@ -64,6 +72,7 @@ verl 当前源码快照基线为 `1876b06`，其包内版本文件仍写 `0.9.1`
 | verl `workers/config/engine.py`、`engine_workers.py`、FSDP `utils.py`/`transformer_impl.py` | FSDP2 实际执行 `freeze_vision_tower`，在包裹前关闭视觉参数梯度；前向、参数存储与原生完整权重发布保留。 |
 | verl `models/transformers/qwen3_vl_value.py`、`utils/model.py`、MCore/Bridge 价值头 hook | 提供独立多模态 critic：真实 Qwen3-VL 语言骨干＋标量价值头，处理嵌套 `language_model.output_layer` 及相应权重加载差异，不让普通文本 critic 误接视觉输入。 |
 | verl `workers/engine/megatron/parallel_context.py`、`transformer_impl.py` | 按 TP/PP/CP/EP/ETP 缓存与激活角色并行上下文，包括惰性权重导出，防止独立 critic 的 EP1 覆盖 MoE actor/reference 的 EP2；不销毁其他角色通信组。 |
+| verl `vllm_rollout.py`、rollout `utils.py` | 权重传递 IPC 可用 `VERL_RUN_ID` 隔离独立 Ray 集群；未设置时保留原 Job ID。采集器按运行目录提供唯一标识，避免两个集群同为 `01000000` 时 socket 冲突。 |
 | verl `experimental/reward_loop/reward_loop.py` | 神经奖励分类保留 prompt/answer 及图片/视频，通过原生 chat classification 传媒体；不再丢成纯文本。无法一致表达的视频元数据组合明确拒绝。 |
 
 视觉参数不更新并不意味着无需发布：保留 verl/vLLM 原生完整导出、二级休眠丢弃权重及后续恢复流程，没有增加视觉权重缓存优化。以上真实配置、FSDP/Bridge 价值头及并行上下文有定向 CPU/Gloo 检查；MoE actor＋独立 critic 的上下文修复另经原配置四卡真机完整运行核查。具体数据在原采集归档中，本文档不重复逐轮记录。

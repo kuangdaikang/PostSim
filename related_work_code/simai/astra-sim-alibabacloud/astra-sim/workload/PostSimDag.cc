@@ -1,5 +1,6 @@
 #include "PostSimDag.hh"
 #include "PostSimEvents.hh"
+#include "PostSimHostTransfers.hh"
 #include "astra-sim/system/DataSet.hh"
 #include "astra-sim/system/IntData.hh"
 #include "astra-sim/system/Sys.hh"
@@ -22,105 +23,13 @@ namespace {
   std::exit(EXIT_FAILURE);
 }
 #ifdef NS3_MTP
-// This pool runs on the same single-LP ns-3 clock as SimCCL. It models
-// pipelined host links, not PCIe packets or CPU submission service.
-class HostTransfers {
- public:
-  struct Resource { double bandwidth; Tick latency; };
-  std::map<int, Resource> resources;
-
-  void configure(int id, double bandwidth, Tick latency) {
-    if (!std::isfinite(bandwidth) || bandwidth <= 0) invalid("invalid transfer bandwidth");
-    auto old = resources.find(id);
-    if (old != resources.end() &&
-        (old->second.bandwidth != bandwidth || old->second.latency != latency)) {
-      invalid("ranks disagree on transfer resources");
-    }
-    resources[id] = {bandwidth, latency};
-  }
-
-  Tick latency(const std::vector<int>& path) const {
-    Tick result = 0;
-    for (int id : path) result += resources.at(id).latency;
-    return result;
-  }
-
-  void start(uint64_t bytes, const std::vector<int>& path, std::function<void()> done) {
-    advance();
-    flows.emplace(next_id++, Flow{static_cast<double>(bytes), 0, path, std::move(done)});
-    schedule();
-  }
-
- private:
-  struct Flow {
-    double remaining, rate;
-    std::vector<int> path;
-    std::function<void()> done;
-  };
-  std::map<int, Flow> flows;
-  int next_id = 0;
-  int64_t last_time = 0;
-  ns3::EventId completion;
-
-  void advance() {
-    int64_t now = ns3::Simulator::Now().GetNanoSeconds();
-    for (auto& entry : flows) entry.second.remaining -= entry.second.rate * (now - last_time);
-    last_time = now;
-  }
-
-  void schedule() {
-    ns3::Simulator::Cancel(completion);
-    if (flows.empty()) return;
-    // Progressive filling gives max-min fairness even when paths have
-    // different private bottlenecks and share only some links.
-    std::set<int> active;
-    std::map<int, double> residual;
-    for (auto& entry : flows) { entry.second.rate = 0; active.insert(entry.first); }
-    for (const auto& entry : resources) residual[entry.first] = entry.second.bandwidth;
-    while (!active.empty()) {
-      std::map<int, int> users;
-      for (int id : active) for (int link : flows.at(id).path) ++users[link];
-      double delta = std::numeric_limits<double>::infinity();
-      for (const auto& entry : users) delta = std::min(delta, residual.at(entry.first) / entry.second);
-      if (!std::isfinite(delta)) invalid("transfer without a resource path");
-      for (int id : active) flows.at(id).rate += delta;
-      std::set<int> saturated;
-      for (const auto& entry : users) {
-        residual[entry.first] -= delta * entry.second;
-        if (residual[entry.first] <= resources.at(entry.first).bandwidth * 1e-12) saturated.insert(entry.first);
-      }
-      for (auto it = active.begin(); it != active.end();) {
-        const auto& path = flows.at(*it).path;
-        if (std::any_of(path.begin(), path.end(), [&](int link) { return saturated.count(link); })) {
-          it = active.erase(it);
-        } else ++it;
-      }
-    }
-    double next = std::numeric_limits<double>::infinity();
-    for (const auto& entry : flows) {
-      if (entry.second.rate <= 0) invalid("transfer cannot make progress");
-      next = std::min(next, entry.second.remaining / entry.second.rate);
-    }
-    const int64_t delay = static_cast<int64_t>(std::max(0.0, std::ceil(next)));
-    completion = ns3::Simulator::Schedule(ns3::NanoSeconds(delay), &HostTransfers::finish, this);
-  }
-
-  void finish() {
-    advance();
-    std::vector<std::function<void()>> completed;
-    for (auto it = flows.begin(); it != flows.end();) {
-      if (it->second.remaining <= 1e-6) {
-        completed.push_back(std::move(it->second.done));
-        it = flows.erase(it);
-      } else ++it;
-    }
-    // No native time elapses in callbacks; newly submitted dependent copies
-    // participate in the same bandwidth update.
-    for (auto& done : completed) done();
-    schedule();
-  }
-};
-HostTransfers host_transfers;
+// Host links share the same max-min resource model with generation.
+PostSim::HostTransfers host_transfers(
+    []() { return ns3::Simulator::Now().GetNanoSeconds(); },
+    [](int64_t delay, std::function<void()> callback) -> PostSim::HostTransfers::Cancel {
+      auto event = ns3::Simulator::Schedule(ns3::NanoSeconds(delay), std::move(callback));
+      return [event]() { ns3::Simulator::Cancel(event); };
+    });
 #endif
 }
 

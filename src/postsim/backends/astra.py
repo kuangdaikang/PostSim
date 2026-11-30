@@ -14,6 +14,8 @@ from ..errors import BackendFailure, Unsupported
 
 _REPORT = re.compile(r"sys\[(\d+)\] iteration (\d+) finished, (\d+) cycles,")
 _NODE_EVENT = re.compile(r"^PostSimNode (start|complete) (\d+) (\d+) (\d+)\s*$")
+_TRANSFER_EVENT = re.compile(r"^PostSimTransfer (\d+) (\d+)\s*$")
+_MEDIA_EVENT = re.compile(r"^PostSimMedia (uploaded|cast|complete) (\d+) (\d+)\s*$")
 
 
 class NativeAstraBackend:
@@ -57,6 +59,10 @@ class NativeAstraBackend:
         self._closed = False
         self._waiting = False
         self.launch_command = None
+        self._transfer_callbacks = {}
+        self._media_callbacks = {}
+        self._next_transfer_id = 0
+        self._in_stream_callback = False
         if configs is not None:
             for name, filename in (("system", "system.json"), ("network", "network.yml"), ("memory", "memory.json")):
                 shutil.copyfile(configs[name], output / filename)
@@ -178,7 +184,7 @@ class NativeAstraBackend:
         return prefix
 
     def _start(self, prefix: Path) -> None:
-        leaders = ([group[0] for group in self._stream_groups] if self._stream_groups else self.capabilities.ranks)
+        leaders = (sorted(group[0] for group in self._stream_groups) if self._stream_groups else self.capabilities.ranks)
         ends = [rank for rank in self.capabilities.ranks if rank not in leaders]
         controllers = ",".join(map(str, leaders))
         end_controllers = ",".join(map(str, ends)) if ends else "-1"
@@ -336,6 +342,20 @@ class NativeAstraBackend:
         self._waiting = True
         return Completion(command_id, start_ns, self.now_ns, tuple(sorted(reports.items())))
 
+    def transfer(self, messages, on_complete):
+        """Issue P2P work while a rank-ready callback holds the native clock."""
+        if not self._in_stream_callback:
+            raise BackendFailure("KV transfers must be submitted from a rank-ready callback")
+        if not messages or any(src == dst or src not in self.capabilities.ranks
+                or dst not in self.capabilities.ranks or type(size) is not int or size < 1
+                for src, dst, size in messages):
+            raise ValueError("KV transfer requires physical endpoints and positive byte counts")
+        identifier = self._next_transfer_id
+        self._next_transfer_id += 1
+        self._transfer_callbacks[identifier] = on_complete
+        self._process.stdin.write("transfer " + json.dumps({"id": identifier, "messages": messages}) + "\n")
+        return identifier
+
     def execute_stream(self, command_id, bootstrap_prefix, on_ready, *, rank_groups):
         """Drive native rank-ready IPC without joining independent instances.
 
@@ -346,8 +366,8 @@ class NativeAstraBackend:
         if self._closed:
             raise BackendFailure("Backend is closed")
         groups = tuple(tuple(group) for group in rank_groups)
-        if tuple(rank for group in groups for rank in group) != self.capabilities.ranks:
-            raise Unsupported("Instance rank groups must partition the native rank order")
+        if tuple(sorted(rank for group in groups for rank in group)) != self.capabilities.ranks:
+            raise Unsupported("Instance rank groups must partition the native ranks")
         if self._stream_groups is not None and self._stream_groups != groups:
             raise Unsupported("Native instance placement cannot change inside a session")
         self._stream_groups = groups
@@ -371,6 +391,27 @@ class NativeAstraBackend:
                     raise BackendFailure("Native rank-ready event timed out") from exc
                 if line is None:
                     raise BackendFailure("Native backend exited during generation")
+                media = _MEDIA_EVENT.match(line)
+                if media:
+                    phase, identifier, tick = media.groups()
+                    identifier, tick = int(identifier), int(tick)
+                    callback = self._media_callbacks.get(identifier)
+                    if callback is None or tick < self.now_ns:
+                        raise BackendFailure(f"Unexpected media completion: {line.strip()}")
+                    self._now_ns = tick
+                    callback(phase, tick)
+                    if phase == "complete":
+                        del self._media_callbacks[identifier]
+                    continue
+                transferred = _TRANSFER_EVENT.match(line)
+                if transferred:
+                    identifier, tick = map(int, transferred.groups())
+                    callback = self._transfer_callbacks.pop(identifier, None)
+                    if callback is None or tick < self.now_ns:
+                        raise BackendFailure(f"Unexpected KV transfer completion: {line.strip()}")
+                    self._now_ns = tick
+                    callback(tick)
+                    continue
                 if _NODE_EVENT.match(line):
                     raise Unsupported("Rank-ready vendor graphs cannot contain unnamed storage callbacks")
                 match = _REPORT.search(line)
@@ -385,9 +426,13 @@ class NativeAstraBackend:
                 self._now_ns = tick
                 ready.add(rank)
                 completed.setdefault((rank, iteration), tick)
-                response = on_ready(rank, iteration, tick)
+                self._in_stream_callback = True
+                try:
+                    response = on_ready(rank, iteration, tick)
+                finally:
+                    self._in_stream_callback = False
                 if response is None:
-                    if ready != set(self.capabilities.ranks):
+                    if ready != set(self.capabilities.ranks) or self._transfer_callbacks or self._media_callbacks:
                         raise BackendFailure("Generation cannot finish while native rank graphs are still running")
                     self._waiting = True
                     self._iteration += 1
@@ -406,6 +451,25 @@ class NativeAstraBackend:
         except Exception:
             self.close()
             raise
+
+    def prepare_media(self, rank, size, path, resources, cast_ns, on_event):
+        """Upload on shared host links, then cast on this idle rank's GPU slot.
+
+        The frontend holds this rank's model graph until the completion event;
+        independent ranks continue executing on the same native clock.
+        """
+        if not self._in_stream_callback:
+            raise BackendFailure("Media preparation requires a rank-ready callback")
+        if (rank not in self.capabilities.ranks or type(size) is not int or size < 1
+                or type(cast_ns) is not int or cast_ns < 0 or not path
+                or len(set(path)) != len(path) or any(link not in resources for link in path)):
+            raise ValueError("Media preparation needs bytes, a host path and a GPU cast cost")
+        identifier = self._next_transfer_id
+        self._next_transfer_id += 1
+        self._media_callbacks[identifier] = on_event
+        self._process.stdin.write("media " + json.dumps(dict(id=identifier, rank=rank, bytes=size,
+            path=path, resources={name: resources[name] for name in path}, cast_ns=cast_ns)) + "\n")
+        return identifier
 
     def close(self) -> None:
         if self._closed:

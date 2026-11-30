@@ -10,6 +10,7 @@ from .contracts import ExecutionPlan, NodeState, Operation
 from .errors import CoverageMissing, StateConflict, Unsupported
 from .megatron_state import MegatronStorageLayout
 from .publication import TransitionCosts
+from .serving_deployment import publication_target
 
 
 def _units(source):
@@ -30,12 +31,12 @@ def _units(source):
 
 
 def _load_numel(source, output, rank, *, storage=False):
-    publication, model = source['publication'], source['model']
-    tp, ep = publication['tensor_parallel_size'], publication['expert_parallel_size']
+    target, model = publication_target(source, rank), source['model']
+    tp, ep = target['tp'], target['ep']
     shape = list(output['shape'])
     if output['expert'] is not None and ep > 1:
         local = model['experts'] // ep
-        if output['expert'] // local != rank % ep:
+        if output['expert'] // local != target['expert_rank']:
             return 0
         return math.prod(shape)
     if storage and (output['name'].endswith('.embed_tokens.weight') or output['name'] == 'lm_head.weight'):
@@ -74,14 +75,15 @@ class MegatronPublicationModel:
         if (publication['backend'] != 'naive' or not publication['free_cache_engine']
                 or publication['dtype'] != 'bfloat16'):
             raise Unsupported('Megatron publication supports resident BF16 naive IPC with cache sleep')
-        if source['model']['experts'] and source['model']['experts'] % publication['expert_parallel_size']:
+        if source['model']['experts'] and any(source['model']['experts'] % publication_target(source, rank)['ep']
+                                             for rank in range(source['ranks'])):
             raise Unsupported('Rollout experts must divide the expert parallel group')
         # Independent shape calculation checks that the publication destination
         # matches the actual serving weight allocation on every physical rank.
         for rank in range(source['ranks']):
             count = sum(_load_numel(source, output, rank, storage=True) for unit in _units(source) for output in unit['outputs'])
-            if count * 2 != residency.weight_bytes:
-                raise StateConflict(f'Megatron publication and serving weights differ on rank {rank}: {count * 2} vs {residency.weight_bytes}')
+            if count * 2 != residency.weight_bytes_by_rank[rank]:
+                raise StateConflict(f'Megatron publication and serving weights differ on rank {rank}: {count * 2} vs {residency.weight_bytes_by_rank[rank]}')
 
     def prepare(self, command, outcomes, samples):
         if command.role != 'publish':
@@ -97,7 +99,7 @@ class MegatronPublicationModel:
         device = f'gpu:{rank}'
         ops, tail, sequence = [], None, 0
         groupmap = p['by_rank'][str(rank)]
-        leader = rank % (publication['tensor_parallel_size'] * publication['data_parallel_size']) == 0
+        leader = publication_target(self.source, rank)['engine_leader']
         def host(label, cost, state=None):
             nonlocal tail
             identity = prefix + '/' + label

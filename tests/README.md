@@ -20,12 +20,13 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src:tests \
 | FSDP2 训练和准备依赖 | `test_training`、`test_preparation` 中对应行为 |
 | Megatron / MoE 训练 | `test_megatron` 中对应项；状态精度/CPU reference 改动用 `test_megatron_precision`、`test_megatron_state_precision` |
 | 生成 DP/TP/EP、分块和视觉 | `test_generation_dp` 中对应项；通信配置变化用 `test_serving_hardware` |
+| PD 部署、请求 KV 交接与双侧发布 | `test_generation_pd`；同时选取 `test_generation_dp` 的合置稠密/MoE回归，视觉 PD 用 `test_generation_pd_vision`，并保留合置视觉检查 |
 | 冻结视觉、权重发布 | 视觉结构与算子键用 `test_vision`；训练存活和冻结用 `test_frozen_vision`；发布用 `test_publication` 中对应项 |
 | 神经奖励模型 | `test_pooling` 核对分类内核；`test_reward` 核对共同时间线和一级休眠 |
 | 原生执行与资源调度 | `test_simai_dag`、`test_transfer_resources`；只改 FlowSim 核心时用 `test_flowsim` |
 | 存储账本 | `test_state`；改变分配/释放合同后补一个受影响的原生角色用例 |
 | 成本读取、缩放和覆盖 | 预检去重用 `test_cost_precheck`；读取与估算用 `test_cost_database`、`test_portable_costs`、`test_serving_costs`、`test_estimated_costs`、`test_ppo_costs` 中对应项 |
-| 固定世界模型规划 | 结构/codec算子用 `test_world_model`；输入规则用 `test_planning_input`；原生生成展开、多副本依赖和释放用 `test_planning` |
+| 固定世界模型规划 | 结构/codec算子用 `test_world_model`；输入规则用 `test_planning_input`；原生生成展开、多副本依赖、合置/PD 策略和释放用 `test_planning` |
 | 完整同步工作流 | GRPO 用 `test_portable_grpo`；PPO 用 `test_ppo`；不重复运行所有角色集成 |
 | 报告与指标 | `test_report`；改变正式输出接线时加一个受影响的整程用例 |
 

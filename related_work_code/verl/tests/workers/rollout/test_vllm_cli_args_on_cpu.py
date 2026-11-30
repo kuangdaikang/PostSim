@@ -273,7 +273,8 @@ class TestVllmColocateZmqHandle:
 
         assert _resolve_vllm_weight_sync_local_rank(0, parallel_config) == 2
 
-    def test_zmq_handle_uses_resolved_dp_rank(self, monkeypatch):
+    @pytest.mark.parametrize("run_id", [None, "collection-a", "collection-b"])
+    def test_zmq_handle_uses_resolved_dp_rank(self, monkeypatch, run_id):
         parallel_config = SimpleNamespace(
             tensor_parallel_size=2,
             data_parallel_size=4,
@@ -288,10 +289,15 @@ class TestVllmColocateZmqHandle:
         )
         monkeypatch.setenv("VERL_REPLICA_RANK", "2")
         monkeypatch.setenv("VERL_RAY_JOB_ID", "job-123")
+        if run_id is None:
+            monkeypatch.delenv("VERL_RUN_ID", raising=False)
+        else:
+            monkeypatch.setenv("VERL_RUN_ID", run_id)
 
         handle = vLLMColocateWorkerExtension._get_zmq_handle(worker)
 
-        assert handle == "ipc:///tmp/rl-colocate-zmq-job-123-replica-2-rank-3.sock"
+        namespace = run_id or "job-123"
+        assert handle == f"ipc:///tmp/rl-colocate-zmq-{namespace}-replica-2-rank-3.sock"
 
 
 if __name__ == "__main__":

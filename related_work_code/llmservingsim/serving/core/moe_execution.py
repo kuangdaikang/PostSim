@@ -21,7 +21,8 @@ def _warn(ctx, reason):
 
 
 def _collective(kind, dims, size):
-    suffix = '' if dims is None else ':'+','.join(str(int(v)) for v in dims)
+    suffix = ('@' + dims if isinstance(dims, str) else
+              '' if dims is None else ':'+','.join(str(int(v)) for v in dims))
     return f'{kind}{suffix} {size}'
 
 

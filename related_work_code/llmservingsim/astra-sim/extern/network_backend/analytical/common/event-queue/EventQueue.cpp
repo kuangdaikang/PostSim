@@ -73,3 +73,14 @@ void EventQueue::schedule_event(const EventTime event_time,
     // add event to event_list
     event_list_it->add_event(callback, callback_arg);
 }
+
+bool EventQueue::cancel_event(Callback callback, CallbackArg argument) noexcept {
+    for (auto it = event_queue.begin(); it != event_queue.end(); ++it) {
+        if (it->cancel_event(callback, argument)) {
+            // The current EventList can still be inside invoke_events().
+            if (it->empty() && it->get_event_time() > current_time) event_queue.erase(it);
+            return true;
+        }
+    }
+    return false;
+}

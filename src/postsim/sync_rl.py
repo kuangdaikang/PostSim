@@ -77,8 +77,8 @@ def run_sync_rl(hardware, task, output, *, serving_repository, simai_binary, cos
                               preparation_delays_ns=preparation, role_io_delays_ns=role_io)
         values = value_class(workloads["critic"], costs, provenance, role="values",
                              preparation_delays_ns=preparation, role_io_delays_ns=role_io)
-    residency = RolloutResidency(generation.ranks, generation.weight_bytes, generation.kv_pool_bytes,
-                                static_buffer_bytes=generation.static_buffer_bytes)
+    residency = RolloutResidency(generation.ranks, generation.weight_bytes_by_rank, generation.kv_pool_bytes_by_rank,
+                                static_buffer_bytes=generation.static_buffer_bytes_by_rank)
     publication = publication_class(source, costs, provenance, residency=residency, transition_costs=transitions,
                                     operator_submit_ns=presets["management"]["publication_parameter_submit"])
     groups, strategies = {}, {}
@@ -100,7 +100,7 @@ def run_sync_rl(hardware, task, output, *, serving_repository, simai_binary, cos
         output / "physical_topology.txt", output / "network.conf", output / "training",
         transfer_resources=transfer_resources, groups=groups, group_strategies=strategies)
     backend = SynchronousBackends(NativeAstraBackend(generation.repository, output / "backend",
-        ranks=len(generation.ranks), configs=generation.configs), training_backend=training)
+        ranks=len(generation.ranks), configs=generation.configs, groups=generation.communication_groups), training_backend=training)
     generation.backend = backend
     if generation.vision:
         generation.media_inputs = MediaInputs(generation, costs, hardware["transfer_paths"])
@@ -146,13 +146,17 @@ def run_sync_rl(hardware, task, output, *, serving_repository, simai_binary, cos
         "Generation uses the configured reference attention implementation; target kernel/library equivalence and executability are not asserted",
         "CUDA Graph scheduling and padding are retained while GPU-active reference costs are shared; CPU graph submission uses a common preset, compilation/fusion differences remain uncalibrated",
         "CPU/VMM uses transaction-local presets shared across hardware/models; accuracy is unvalidated",
-        "Visual inputs are uploaded at the generation entry along actual instance routes; all routed replicas wait for preparation and inputs remain resident through that call; within-generation input/compute overlap is approximated",
+        "Initial visual inputs use an entry preparation barrier on their colocated/P routes; D-local recomputation restores inputs on the active serving clock with shared host links and a rank-local cast; independent instances remain runnable",
         "Rank-local host submissions, role input/output and publication management use coarse presets; allocator internals and within-operator preparation overlap remain omitted; storage admission remains at GPU use",
         "Publication counts parameter submissions, bucket metadata and leader RPCs; receiver CPU work is aggregated per bucket and its cross-rank future join is approximated at the existing final barrier",
         "Rule scoring and advantage bookkeeping use separate common presets; an enabled frozen reward model replaces rule scoring with native pooling inference and level-one weight copies; no numeric rewards are required"]
     if training.simulation.network_backend == "flowsim":
         runtime["limitations"].append(
             "Training FlowSim shares directed-link bandwidth dynamically; packet queues, PFC/ECN and retransmissions are omitted and accuracy is unvalidated")
+    if generation.disaggregated:
+        runtime["limitations"].append(
+            "PD sends block-aligned request KV after prefill, including P's first output token in the supplied output length; "
+            "D starts only after transfer completion. Native generation links omit dynamic flow contention; PD accuracy is not validated")
     runtime["cpu_vmm_preset"] = {"duration_ns": presets,
         "source": database.control_source}
     runtime["transition_costs"] = {"duration_ns": transitions.durations, "source": transitions.provenance}

@@ -52,7 +52,10 @@ def prepare_communication(cluster, *, profile=None, source=None):
         metadata.update(kind="no_collectives", source=None)
         return resolved, metadata
     if profile is None:
-        if scope is not None:
+        if scope is not None and any(instance["pd_type"] is not None for instance in instances):
+            resolved.pop("collective_scope", None)
+            resolved["collective_links"] = {}
+        elif scope is not None:
             raise CoverageMissing("Generation group or physical link differs from the calibrated hardware scope; "
                                   "select an explicit communication estimate database")
         metadata.update(kind="native_parameters", source="explicit cluster or hardware.yaml",
@@ -62,7 +65,7 @@ def prepare_communication(cluster, *, profile=None, source=None):
     if (profile["kind"] != "estimated" or profile["model"] != "llmservingsim_ring"
             or resolved["num_nodes"] != 1
             or any(size not in profile["domain_sizes"] for size in domain_sizes)
-            or any(instance["pp_size"] != 1 or instance["pd_type"] is not None for instance in instances)):
+            or any(instance["pp_size"] != 1 for instance in instances)):
         raise Unsupported("Communication estimates cover only the declared collective rank counts without PP")
     # The library changes edge weights, never physical paths or logical groups.
     def adjusted(bandwidth, latency, rule):

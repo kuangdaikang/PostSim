@@ -74,6 +74,16 @@ class SynchronousBackends:
             return on_ready(rank, iteration, tick + self.offset_ns)
         return self._completion(self.event_backend.execute_stream(command_id, bootstrap_prefix, ready, rank_groups=rank_groups))
 
+    def transfer(self, messages, on_complete):
+        """KV handoffs remain inside the active inference backend's timeline."""
+        return self.event_backend.transfer(messages, lambda tick: on_complete(tick + self.offset_ns))
+
+    def prepare_media(self, rank, size, path, cast_ns, on_event):
+        if self.training_backend is None:
+            raise Unsupported("Media upload needs configured host transfer resources")
+        return self.event_backend.prepare_media(rank, size, path, self.training_backend.transfer_resources,
+            cast_ns, lambda phase, tick: on_event(phase, tick + self.offset_ns))
+
     @contextmanager
     def serving_session(self, event_backend):
         """Run another native inference session on the same serial timeline."""
