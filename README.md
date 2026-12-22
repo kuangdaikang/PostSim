@@ -85,3 +85,7 @@ python -m postsim report --simulation outputs/qwen3_8b_grpo
 
 - [核心实现](src/postsim/)和[测试指南](tests/README.md)
 - [后端源码版本](related_work_code/VENDORED_SOURCES.md)和[接口改动](related_work_code/LOCAL_MODIFICATIONS.md)
+
+## 开源许可证
+
+PostSim 自有代码采用 [Apache License 2.0](LICENSE)。[第三方源码与补丁](related_work_code/VENDORED_SOURCES.md) 保留各自的许可证及版权声明。复用或分发这些组件时，请查阅相应目录中的许可条款。
