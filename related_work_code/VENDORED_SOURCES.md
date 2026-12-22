@@ -27,7 +27,7 @@ The unchanged iVideoGPT snapshot was added on 2026-11-06; its Git metadata is re
 
 ## Independent comparison checkouts
 
-These local repositories are explicitly ignored by PostSim Git. ReaL and SimAI＋LLMServingSim supply the two selected baselines; RLinf is retained only for historical reference. They are not replacements for the adapted runtime vendors above. Updated on 2026-11-19. Evaluation permits existing operator data, synthesized inputs, configuration/interface adaptation and correctness repairs while preserving each tool's estimation, scheduling, resource and workflow models. Missing phases and new PostSim modeling mechanisms must not be added. The current input rules are maintained in [BASELINE_PROTOCOL.md](BASELINE_PROTOCOL.md); results are in [the DAC2027 comparison](../../.artifacts/experiments/dac2027/baselines/comparison.md).
+These local repositories are explicitly ignored by PostSim Git. ReaL and SimAI＋LLMServingSim supply the two selected baselines; RLinf is retained only for historical reference. They are not replacements for the adapted runtime vendors above. Updated on 2026-11-19. Evaluation permits existing operator data, synthesized inputs, configuration/interface adaptation and correctness repairs while preserving each tool's estimation, scheduling, resource and workflow models. Missing phases and new PostSim modeling mechanisms must not be added.
 
 | Path | Upstream | Checkout commit | Purpose |
 |---|---|---|---|

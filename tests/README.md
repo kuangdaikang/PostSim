@@ -1,16 +1,14 @@
-# 按改动选择测试
+# 测试指南
 
-`tests/` 只保留 PostSim 当前运行路径的合同与机制回归。成本采集检查放在研究目录的 `.artifacts/cost_collection/checks/`；真机观测和精度统计检查放在 `.artifacts/validation_tools/checks/`，不随框架日常修改执行。
-
-**每次只跑改动直接影响的模块或用例。** 文档、记录和数据归档不运行仿真；单个行为修改不运行全套。示例：
+从仓库根目录执行，按改动选择对应模块或单个用例。只修改文档时无需运行仿真。
 
 ```bash
 CUDA_VISIBLE_DEVICES= PYTHONPATH=src:tests \
-  ../.venvs/llmservingsim/bin/python -m unittest test_training -v
+  python -m unittest test_training -v
 
 # 只改变反向预取依赖时，可进一步限定到这一项。
 CUDA_VISIBLE_DEVICES= PYTHONPATH=src:tests \
-  ../.venvs/llmservingsim/bin/python -m unittest \
+  python -m unittest \
   test_training.OperatorTests.test_backward_prefetch_can_overlap_current_unit_without_skipping_readiness -v
 ```
 
@@ -30,8 +28,8 @@ CUDA_VISIBLE_DEVICES= PYTHONPATH=src:tests \
 | 完整同步工作流 | GRPO 用 `test_portable_grpo`；PPO 用 `test_ppo`；不重复运行所有角色集成 |
 | 报告与指标 | `test_report`；改变正式输出接线时加一个受影响的整程用例 |
 
-只有修改共同执行合同或多个组件接口时，才选择相关整程检查；版本收束需要全套时再显式运行。不得因为“更新了代码”就默认执行整套或上游仓库测试。
+修改多个组件共享的接口时，再增加相关的整程检查。
 
 原生执行检查需要已编译的 SimAI、ASTRA 和 Chakra，但只使用 CPU。`test_verl_source` 仅在设置 `POSTSIM_VERL_PYTHON` 时启动真实 verl CPU 准备；Megatron 真实 hook 检查使用 `POSTSIM_MEGATRON_PYTHON`。它们不加载模型权重。依赖不足导致的跳过不代表通过。
 
-共享小型输入集中在 `fixtures.py`，常规整程检查只替代 verl 的配置准备调用，之后的配置转换、原生后端及状态管理仍走正式路径。新增测试应对应当前合同或已发现的错误；同一路径的重复 smoke、历史里程碑及采集脚本检查不再加入这里。
+共享小型输入集中在 `fixtures.py`，常规整程检查只替代 verl 的配置准备调用，之后的配置转换、原生后端及状态管理仍走正式路径。

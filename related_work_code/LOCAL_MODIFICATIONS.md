@@ -1,6 +1,6 @@
 # 上游源码与本地改造
 
-本文件记录当前保留的接口、正确性修复和执行优化，不再逐次记录校准过程。来源、完整 commit 和许可证见 [VENDORED_SOURCES.md](VENDORED_SOURCES.md)；baseline 的输入与建模边界见 [BASELINE_PROTOCOL.md](BASELINE_PROTOCOL.md)。更新于 2026-11-29。
+本文件记录当前保留的接口、正确性修复和执行优化，不再逐次记录校准过程。来源、完整 commit 和许可证见 [VENDORED_SOURCES.md](VENDORED_SOURCES.md)。更新于 2026-11-29。
 
 PostSim 运行后端与独立 baseline 分开维护。`simai/`、`llmservingsim/`、`verl/` 等按普通源码快照管理；`realhf/`、`simai_baseline/`、`llmservingsim_baseline/` 保留独立 checkout，不以 PostSim 的扩展执行器替代原工具。
 
@@ -81,7 +81,7 @@ verl 当前源码快照基线为 `1876b06`，其包内版本文件仍写 `0.9.1`
 
 ## 4. 独立 baseline 的本地修复
 
-只修已有功能和输入接口，不移植 PostSim 状态时间线、调度或未覆盖阶段。当前实验方式与输入版本以 [BASELINE_PROTOCOL.md](BASELINE_PROTOCOL.md) 为准，结果见 [正式对照](../../.artifacts/experiments/dac2027/baselines/comparison.md)。RLinf 已退出当前对照。
+只修已有功能和输入接口，不移植 PostSim 状态时间线、调度或未覆盖阶段。
 
 | 工具与补丁 | 保留的修改 |
 |---|---|
@@ -92,6 +92,6 @@ verl 当前源码快照基线为 `1876b06`，其包内版本文件仍写 `0.9.1`
 | SimAI Analytical：[local DP](simai_analytical_local_dp_fix.patch) | 单节点 DP/DP_EP 使用原同机带宽分支，避免 TP2/NIC 整除为零导致负带宽溢出；单 rank/空消息为零，非法带宽报错。 |
 | LLMServingSim：[synthetic MoE](llmservingsim_synthetic_moe_input.patch) | 原组件接口接受明确标记的算子合成数据，保留形状、布局、覆盖及校验要求，不把合成输入伪称原生采集；原插值、调度和通信不变。 |
 
-ReaL 的有效层输入由目标算子、串行通信/搬运和通用提交公式合成，不调用 PostSim DAG；SimAI/AIOB 保持原计算窗口口径，LLMServingSim 保持设备成本口径。提交经验值、dtype 和 grouped GEMM 实际调用计数等输入约定只在 baseline 规范维护，避免在此重复成另一套配置。
+ReaL 的有效层输入由目标算子、串行通信/搬运和通用提交公式合成，不调用 PostSim DAG；SimAI/AIOB 保持原计算窗口口径，LLMServingSim 保持设备成本口径。
 
 独立包级诊断构建曾应用空 NVSwitch 和直连路由兼容修复；该诊断不产生正式 baseline 结果。PostSim 与 baseline 的 endpoint 等参数各自在对应硬件配置中维护，不因任一默认值调整自动重算已固定结果。

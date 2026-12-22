@@ -34,7 +34,6 @@ htmlcov/
 # Vendor only the backends and workload source actually called by PostSim.
 /related_work_code/*
 !/related_work_code/README.md
-!/related_work_code/BASELINE_PROTOCOL.md
 !/related_work_code/LOCAL_MODIFICATIONS.md
 !/related_work_code/VENDORED_SOURCES.md
 !/related_work_code/realhf_sync_fix.patch
